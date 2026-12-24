@@ -1,0 +1,137 @@
+# Builds RustCord for macOS 10.15 Catalina (Intel) and packages it as a .dmg.
+# Actions tab > "Catalina DMG" > Run workflow. Download the result under Artifacts.
+name: Catalina DMG
+
+on:
+  push:
+    branches: [catalina-build]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Which RustCord to build
+        type: choice
+        default: Vexa1 snapshot (0.4.50 beta)
+        options:
+          - Vexa1 snapshot (0.4.50 beta)
+          - Original project (0.4.56)
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "10.15"
+  # Full optimisation. Ivy Bridge is the oldest CPU in any Mac that runs Catalina.
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  RUSTFLAGS: -C target-cpu=ivybridge
+
+jobs:
+  dmg:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ startsWith(inputs.version, 'Original') && 'VRonGitHub/RustCord' || 'Vexa1/rustcord' }}
+          ref: ${{ startsWith(inputs.version, 'Original') && '92d864a33f424d13e0fa4c297d5dc3b83de3fdba' || '0b30358e0bf1b2eff4b40d81af92dd156b699960' }}
+          persist-credentials: false
+
+      - name: Install nasm
+        run: brew install nasm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Patch for Catalina
+        run: |
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import hashlib, io, pathlib, re, tarfile, urllib.request
+          P = pathlib.Path
+
+          def edit(path, old, new):
+              p = P(path); s = p.read_text()
+              assert old in s, f"{path}: expected text not found: {old!r}"
+              p.write_text(s.replace(old, new))
+
+          # 1. cpal: remove the macOS 14.2 "process tap" calls (system-audio recording,
+          #    which RustCord doesn't offer on macOS). Without this dyld can't load the app.
+          cpal = P("crates/vendor/cpal")
+          if not cpal.exists():  # older snapshots use the crates.io copy
+              want = re.search(r'name = "cpal"\nversion = "0\.18\.2"\n.*\nchecksum = "(\w+)"',
+                               P("Cargo.lock").read_text()).group(1)
+              data = urllib.request.urlopen(urllib.request.Request(
+                  "https://static.crates.io/crates/cpal/cpal-0.18.2.crate",
+                  headers={"User-Agent": "catalina-build"})).read()
+              assert hashlib.sha256(data).hexdigest() == want, "cpal checksum mismatch"
+              tarfile.open(fileobj=io.BytesIO(data)).extractall("crates/vendor")
+              (cpal.parent / "cpal-0.18.2").rename(cpal)
+              edit("Cargo.toml", "[patch.crates-io]\n",
+                   '[patch.crates-io]\ncpal = { path = "crates/vendor/cpal" }\n')
+
+          (cpal / "src/host/coreaudio/macos/loopback.rs").write_text('''\
+          //! Catalina build: process taps need macOS 14.2, so loopback is unsupported.
+          use super::device::Device;
+          use crate::{Error, ErrorKind};
+
+          #[derive(PartialEq, Eq)]
+          pub struct LoopbackDevice {
+              pub aggregate_device: Device,
+          }
+
+          impl LoopbackDevice {
+              pub fn from_device(_device: &Device) -> Result<Self, Error> {
+                  Err(ErrorKind::UnsupportedOperation.into())
+              }
+          }
+          ''')
+
+          # 2. Allow the app to start on 10.15.
+          edit("packaging/macos/Info.plist", "<string>11.0</string>", "<string>10.15</string>")
+
+          # 3. The updater would install the official build (macOS 11+) over this one.
+          edit("apps/rustcord/src/updater.rs",
+               '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n',
+               '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n'
+               '        if cfg!(target_os = "macos") {\n            return None;\n        }\n')
+
+          # 4. Package an Intel-only app (every Catalina Mac is Intel).
+          pkg = "packaging/macos/package.sh"
+          edit(pkg, '"$arm" "$intel"\n', '"$intel"\n')
+          if '"$(dirname "$arm")/$helper" ' in P(pkg).read_text():
+              edit(pkg, '"$(dirname "$arm")/$helper" ', '')
+          for f in (pkg, "packaging/macos/smoke-test.sh"):
+              edit(f, "macos-universal", "macos10.15-intel")
+          print("patched")
+          PY
+          python3 "$RUNNER_TEMP/patch.py"
+
+      - name: Build
+        run: |
+          extra=""
+          if [ -d crates/nowplaying-mac-helper ]; then extra="-p nowplaying-mac-helper"; fi
+          cargo build --release -p rustcord $extra --target x86_64-apple-darwin
+
+      - name: Check the program against Catalina
+        run: |
+          bin=target/x86_64-apple-darwin/release/rustcord
+          otool -l "$bin" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN/{f=1} f && /minos|version/{print "minimum macOS: " $2; exit}'
+          if nm -u "$bin" | grep ProcessTap; then echo "macOS 14 audio calls are still linked"; exit 1; fi
+          # A newer-macOS framework that is required (not weak) stops the app opening.
+          if otool -l "$bin" | grep -A2 'cmd LC_LOAD_DYLIB' | grep -E 'UniformTypeIdentifiers|ScreenCaptureKit'; then
+            echo "requires a framework Catalina doesn't have"; exit 1
+          fi
+
+      - name: Make the DMG
+        run: |
+          bin=target/x86_64-apple-darwin/release/rustcord
+          sh packaging/macos/package.sh "$bin" "$bin"
+
+      - name: Start it once (on the build Mac, not Catalina)
+        run: sh packaging/macos/smoke-test.sh
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: RustCord-Catalina
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/smoke/
