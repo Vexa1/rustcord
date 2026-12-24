@@ -99,6 +99,138 @@ jobs:
               edit(pkg, '"$(dirname "$arm")/$helper" ', '')
           for f in (pkg, "packaging/macos/smoke-test.sh"):
               edit(f, "macos-universal", "macos10.15-intel")
+          FALLBACK = r'''
+            // Catalina build: Discord's page needs Safari 15.4 or newer and stays blank on
+            // an older engine. Show a plain sign-in form then. Its requests take the same
+            // path as the page's (window.fetch above), so RustCord makes them itself.
+            const oldEngine = !Array.prototype.at;
+            const relayFetch = window.fetch;
+            const signInForm = () => {
+              const make = (tag, css, text) => {
+                const e = document.createElement(tag);
+                e.style.cssText = css;
+                if (text) e.textContent = text;
+                return e;
+              };
+              const field = "display:block;box-sizing:border-box;width:100%;margin:8px 0;padding:11px;border-radius:6px;border:1px solid #3f4147;background:#1e1f22;color:#fff;font:15px -apple-system,sans-serif";
+              const button = field + ";background:#5865f2;border:0;cursor:pointer";
+              const screen = make("div", "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;overflow:auto;background:#131416;color:#dbdee1;font:15px -apple-system,sans-serif");
+              const card = make("div", "max-width:340px;margin:48px auto;padding:0 16px");
+              const status = make("p", "min-height:20px;color:#f9a8a8");
+              const form = make("form", "");
+              const captcha = make("div", "margin:12px 0");
+              card.append(make("h2", "color:#fff", "Log in to Discord"), form, captcha, status);
+              screen.append(card);
+              document.documentElement.append(screen);
+
+              const input = (type, placeholder, complete) => {
+                const e = make("input", field);
+                Object.assign(e, { type, placeholder, autocomplete: complete, required: true });
+                return e;
+              };
+              const say = text => { status.textContent = text || ""; };
+              let fingerprint = null;
+              relayFetch("/api/v9/experiments").then(r => r.json()).then(d => { fingerprint = d.fingerprint; }).catch(() => {});
+
+              const solve = data => new Promise((resolve, reject) => {
+                const render = () => {
+                  captcha.textContent = "";
+                  const box = make("div", "");
+                  captcha.append(box);
+                  const id = window.hcaptcha.render(box, { sitekey: data.captcha_sitekey, theme: "dark", callback: resolve });
+                  if (data.captcha_rqdata) window.hcaptcha.setData(id, { rqdata: data.captcha_rqdata });
+                };
+                if (window.hcaptcha) return render();
+                const s = document.createElement("script");
+                const known = document.querySelector("script[nonce]");
+                if (known) s.nonce = known.nonce;
+                s.src = "https://js.hcaptcha.com/1/api.js?render=explicit";
+                s.onload = () => window.hcaptcha.ready ? window.hcaptcha.ready(render) : render();
+                s.onerror = () => { s.remove(); reject(new Error("The captcha couldn't load.")); };
+                document.head.append(s);
+              });
+
+              const call = async (path, body, extra) => {
+                const headers = Object.assign({ "Content-Type": "application/json" }, fingerprint ? { "X-Fingerprint": fingerprint } : {}, extra);
+                const r = await relayFetch("/api/v9/auth/" + path, { method: "POST", headers, body: JSON.stringify(body) });
+                const data = await r.json().catch(() => ({}));
+                if (data.captcha_sitekey && !extra) {
+                  say("Complete the captcha to continue.");
+                  const solved = { "X-Captcha-Key": await solve(data) };
+                  if (data.captcha_rqtoken) solved["X-Captcha-Rqtoken"] = data.captcha_rqtoken;
+                  if (data.captcha_session_id) solved["X-Captcha-Session-Id"] = data.captcha_session_id;
+                  captcha.textContent = "";
+                  say("Signing in…");
+                  return call(path, body, solved);
+                }
+                if (!r.ok) {
+                  const first = Object.values(data.errors || {})[0];
+                  throw new Error((first && first._errors && first._errors[0].message) || data.message || "Discord answered " + r.status);
+                }
+                return data;
+              };
+
+              // (A successful sign-in never comes back here: RustCord takes the login.)
+              let busy = false;
+              const submit = work => async event => {
+                event.preventDefault();
+                if (busy) return;
+                busy = true;
+                say("Signing in…");
+                try { await work(); } catch (e) { say(e.message); }
+                busy = false;
+              };
+
+              const email = input("text", "Email or phone number", "username");
+              const password = input("password", "Password", "current-password");
+              const go = make("button", button, "Log in");
+              form.append(email, password, go);
+
+              const askCode = data => {
+                const code = input("text", data.totp ? "Code from your authenticator app (or a backup code)" : "Backup code", "one-time-code");
+                const ids = { ticket: data.ticket, login_instance_id: data.login_instance_id };
+                let bySms = false;
+                const verify = make("button", button, "Verify");
+                form.textContent = "";
+                form.append(code, verify);
+                if (data.sms) {
+                  const sms = make("button", button, "Text me a code instead");
+                  sms.type = "button";
+                  sms.onclick = submit(async () => {
+                    const sent = await call("mfa/sms/send", { ticket: data.ticket });
+                    bySms = true;
+                    code.placeholder = "Code from the text message";
+                    say("Code sent to " + (sent.phone || "your phone") + ".");
+                  });
+                  form.append(sms);
+                }
+                say("Two-factor code required.");
+                form.onsubmit = submit(async () => {
+                  const value = code.value.replace(/[\s-]/g, "");
+                  const method = bySms ? "sms" : data.totp && /^\d{6}$/.test(value) ? "totp" : "backup";
+                  await call("mfa/" + method, Object.assign({ code: value }, ids));
+                });
+              };
+
+              form.onsubmit = submit(async () => {
+                const data = await call("login", { login: email.value.trim(), password: password.value, undelete: false });
+                if (data.mfa) askCode(data);
+                else if (data.suspended_user_token) say("Discord has suspended this account.");
+              });
+            };
+          '''
+          # 5. A sign-in form for web engines too old for Discord's login page.
+          js = "apps/rustcord/src/login-handoff.js"
+          anchor = ('  addEventListener("DOMContentLoaded", () => {\n'
+                    '    if (typeof PublicKeyCredential === "undefined") note(')
+          edit(js, anchor, FALLBACK +
+               '  addEventListener("DOMContentLoaded", () => {\n'
+               '    const show = () => {\n'
+               '      if (!delivered && !document.querySelector(\'input[type="password"]\')) signInForm();\n'
+               '    };\n'
+               '    if (oldEngine) return show();\n'
+               '    setTimeout(show, 10000);\n'
+               '    if (typeof PublicKeyCredential === "undefined") note(')
           print("patched")
           PY
           python3 "$RUNNER_TEMP/patch.py"
