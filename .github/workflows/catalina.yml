@@ -6,14 +6,6 @@ on:
   push:
     branches: [catalina-build]
   workflow_dispatch:
-    inputs:
-      version:
-        description: Which RustCord to build
-        type: choice
-        default: Vexa1 snapshot (0.4.50 beta)
-        options:
-          - Vexa1 snapshot (0.4.50 beta)
-          - Original project (0.4.56)
 
 permissions:
   contents: read
@@ -29,10 +21,9 @@ jobs:
   dmg:
     runs-on: macos-15-intel
     steps:
+      # Builds the code in this repository, so syncing your fork updates the app.
       - uses: actions/checkout@v7
         with:
-          repository: ${{ startsWith(inputs.version, 'Original') && 'VRonGitHub/RustCord' || 'Vexa1/rustcord' }}
-          ref: ${{ startsWith(inputs.version, 'Original') && '92d864a33f424d13e0fa4c297d5dc3b83de3fdba' || '0b30358e0bf1b2eff4b40d81af92dd156b699960' }}
           persist-credentials: false
 
       - name: Install nasm
