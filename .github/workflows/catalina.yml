@@ -282,7 +282,7 @@ jobs:
 
           #[link(name = "VideoToolbox", kind = "framework")]
           unsafe extern "C" {
-              static kVTVideoDecoderSpecificationEnableHardwareAcceleratedVideoDecoder: Ref;
+              static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: Ref;
               static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: Ref;
               static kVTDecompressionPropertyKey_RealTime: Ref;
               fn VTDecompressionSessionCreate(allocator: Ref, format: Ref, specification: Ref, attributes: Ref, callback: *const OutputCallback, out: *mut Ref) -> Status;
@@ -356,7 +356,7 @@ jobs:
                       };
                       let pixel_format = Owned(CFNumberCreate(null(), CF_NUMBER_SINT32, std::ptr::from_ref(&NV12_VIDEO_RANGE).cast()));
                       let attributes = dictionary(kCVPixelBufferPixelFormatTypeKey, pixel_format.0);
-                      let specification = dictionary(kVTVideoDecoderSpecificationEnableHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+                      let specification = dictionary(kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
                       let callback = OutputCallback { call: output, context: null_mut() };
                       let mut session = null();
                       if VTDecompressionSessionCreate(null(), format.0, specification.0, attributes.0, &callback, &mut session) != 0 {
@@ -621,16 +621,20 @@ jobs:
           PY
           python3 "$RUNNER_TEMP/patch.py"
 
-      - name: Build
-        run: |
-          extra=""
-          if [ -d crates/nowplaying-mac-helper ]; then extra="-p nowplaying-mac-helper"; fi
-          cargo build --release -p rustcord $extra --target x86_64-apple-darwin
+      # A few minutes: a mistake in the video decoder stops here, not after the long build.
+      - name: Check that the video decoder links
+        run: cargo test -p voice --target x86_64-apple-darwin --no-run
 
       # If this step shows a warning, the app still works: it falls back to software.
       - name: Test hardware video decoding
         continue-on-error: true
         run: cargo test -p voice --target x86_64-apple-darwin videotoolbox -- --nocapture
+
+      - name: Build
+        run: |
+          extra=""
+          if [ -d crates/nowplaying-mac-helper ]; then extra="-p nowplaying-mac-helper"; fi
+          cargo build --release -p rustcord $extra --target x86_64-apple-darwin
 
       - name: Check the program against Catalina
         run: |
