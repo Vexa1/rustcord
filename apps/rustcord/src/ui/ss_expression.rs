@@ -43,11 +43,12 @@ impl<Op: Clone + 'static> Calls<Op> {
     }
 
     /// Hand the calls Discord has answered to `done` (run after the frame,
-    /// with `&mut RustCord`).
+    /// with `&mut RustCord`). One that's neither answered nor under way was
+    /// lost with its session (Ctrl + R, another account).
     pub(super) fn poll(&mut self, app: &RustCord, acts: &mut Vec<Act>, done: fn(&mut RustCord, Op, Result<Value, String>)) {
         self.0.retain(|(tag, op)| {
             if app.api_result(tag).is_none() {
-                return true;
+                return app.api_busy(tag);
             }
             let (tag, op) = (tag.clone(), op.clone());
             acts.push(Act::Run(Box::new(move |app: &mut RustCord| {
@@ -291,7 +292,7 @@ fn emoji_field(ui: &mut Ui, t: &Theme, label: &str, id: egui::Id, text: &mut Str
         let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
         ui.painter().rect_filled(r, 8.0, overlay(0.06));
         match EmojiPick::resolve(text, server) {
-            Some(p) => egui::Image::new(p.image()).paint_at(ui, r.shrink(6.0)),
+            Some(p) => super::super::paint_contained(ui, r.shrink(6.0), egui::Image::new(p.image())),
             None => {
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::EMOJI, icon_font(16.0), t.interactive_muted);
             }
@@ -332,7 +333,7 @@ fn round_button(ui: &Ui, t: &Theme, center: egui::Pos2, id: egui::Id, glyph: &st
 /// The red "×" on a hovered row or tile; a spinner while it's deleting.
 fn delete_button(ui: &mut Ui, t: &Theme, r: Rect, id: egui::Id, show: bool, deleting: bool) -> bool {
     if deleting {
-        ui.put(r, egui::Spinner::new().size(14.0));
+        super::super::put_over(ui, r, egui::Spinner::new().size(14.0));
         return false;
     }
     let xr = ui.interact(r, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -549,7 +550,7 @@ impl RustCord {
         let y = r.bottom() - 22.0;
         let mut x = r.left() + 10.0;
         if let Some(url) = super::super::emoji_image(None, tags.split(',').next(), false) {
-            egui::Image::new(url).paint_at(ui, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)));
+            super::super::paint_contained(ui, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)), egui::Image::new(url));
             x += 20.0;
         }
         ui.painter_at(r.shrink2(vec2(8.0, 0.0))).text(pos2(x, y), Align2::LEFT_CENTER, name, super::bold_font(14.0), t.header_primary);
@@ -563,7 +564,7 @@ impl RustCord {
             s.dialog = Some(StickerDialog::Delete { id, name: name.to_string() });
         } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             let form = StickerForm { name: name.to_string(), emoji: tags.to_string(), description: super::vstr(v, "description").to_string() };
-            let by = uploader(v).map(|u| u.display_name().to_string());
+            let by = uploader(v).map(|u| crate::streamer::name(&u).into_owned());
             s.dialog = Some(StickerDialog::Edit { id, format, by, orig: form.clone(), form });
         }
     }
@@ -922,7 +923,7 @@ impl RustCord {
                 None => v.get("emoji_name").and_then(Value::as_str).filter(|e| !e.is_empty()).map(crate::emoji::twemoji_url),
             };
             if let Some(url) = emoji {
-                egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(x + 11.0, row.center().y), vec2(22.0, 22.0)));
+                super::super::paint_contained(ui, Rect::from_center_size(pos2(x + 11.0, row.center().y), vec2(22.0, 22.0)), egui::Image::new(url));
                 x += 30.0;
             }
             let name_clip = ui.painter_at(Rect::from_min_max(row.min, pos2(user_x - 16.0, row.bottom())));
@@ -932,7 +933,7 @@ impl RustCord {
                 let av = Rect::from_center_size(pos2(user_x + 12.0, row.center().y), vec2(24.0, 24.0));
                 super::super::paint_avatar(ui, av, Some(u.avatar_or_default(64)), u.display_name());
                 let p = ui.painter_at(Rect::from_min_max(pos2(av.right() + 8.0, row.top()), pos2(vol_x - 12.0, row.bottom())));
-                p.text(pos2(av.right() + 8.0, row.center().y), Align2::LEFT_CENTER, u.display_name(), FontId::proportional(14.0), t.text_normal);
+                p.text(pos2(av.right() + 8.0, row.center().y), Align2::LEFT_CENTER, crate::streamer::name(&u), FontId::proportional(14.0), t.text_normal);
             }
             ui.painter().text(pos2(vol_x, row.center().y), Align2::LEFT_CENTER, format!("{:.0}%", volume * 100.0), FontId::proportional(14.0), t.text_normal);
 

@@ -14,11 +14,12 @@
 use super::game_mentions::{self, Hit};
 use super::paint_avatar;
 use crate::app::RustCord;
-use crate::features::MentionQuery;
+use crate::features::{MentionQuery, PickedMention};
 use crate::store::ListItem;
 use discord::model::{channel_kind, Id, User};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Order, Rect, Sense, Stroke};
 use std::collections::HashSet;
+use std::ops::Range;
 
 const MENTION_EVERYONE: u64 = 1 << 17;
 /// Discord lists at most this many members, then the roles.
@@ -137,9 +138,73 @@ pub(crate) fn user_tag(u: &User) -> String {
     }
 }
 
+/// The most picks a session remembers (see `ComposeTools::picked`).
+const PICKED_KEPT: usize = 50;
+
+/// Remember a pick (once; the latest last).
+fn remember(picked: &mut Vec<PickedMention>, pick: PickedMention) {
+    picked.retain(|p| *p != pick);
+    if picked.len() >= PICKED_KEPT {
+        picked.remove(0);
+    }
+    picked.push(pick);
+}
+
+/// The name a person goes in the box as, as Discord's box shows them: their
+/// server nickname, else their display name, else their username.
+fn shown_name(user: &User, nick: Option<&str>) -> String {
+    nick.map(str::trim).filter(|n| !n.is_empty()).unwrap_or_else(|| user.display_name().trim()).to_string()
+}
+
+/// What a person picked from the list goes in the box as: "@" and their
+/// [`shown_name`], or with Streamer Mode hiding personal information
+/// Discord's non-identifiable tag ("@a…"). It's remembered in `picked` with
+/// whose it is, so it shows as a mention and becomes theirs when sent. A
+/// name that went in for someone else this session isn't used again: their
+/// username goes in instead, else their raw mention, so nobody can be
+/// mistaken for another (nor for @everyone / @here).
+fn user_insert(user: &User, nick: Option<&str>, picked: &mut Vec<PickedMention>) -> String {
+    let shown = if crate::streamer::hides_personal() { crate::streamer::tag(user, crate::streamer::Identifiable::Never) } else { shown_name(user, nick) };
+    let username = (!crate::streamer::hides_personal()).then(|| user_tag(user));
+    let free = |name: &str| {
+        !name.is_empty()
+            && !["everyone", "here"].iter().any(|w| name.eq_ignore_ascii_case(w))
+            && !picked.iter().any(|p| p.sigil == '@' && p.name.eq_ignore_ascii_case(name) && p.user != Some(user.id))
+    };
+    let Some(name) = [Some(shown), username].into_iter().flatten().find(|n| free(n)) else {
+        return format!("<@{}> ", user.id);
+    };
+    remember(picked, PickedMention { sigil: '@', name: name.clone(), user: Some(user.id), color: 0 });
+    format!("@{name} ")
+}
+
+/// Where `text` shows something picked from the lists, as Discord's
+/// mention pills: (first char, chars, role colour or 0). The legacy chat
+/// input shows plain text.
+pub(super) fn pill_spans(text: &str, picked: &[PickedMention]) -> Vec<(usize, usize, u32)> {
+    if picked.is_empty() || super::LEGACY_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for sigil in ['@', '#'] {
+        let names: Vec<(String, String)> = picked.iter().enumerate().filter(|(_, p)| p.sigil == sigil).map(|(i, p)| (p.name.clone(), i.to_string())).collect();
+        if names.is_empty() || !text.contains(sigil) {
+            continue;
+        }
+        for (span, index) in find_names(text, sigil, &names) {
+            let start = text[..span.start].chars().count();
+            let color = index.parse::<usize>().ok().and_then(|i| picked.get(i)).map_or(0, |p| p.color);
+            out.push((start, text[span].chars().count(), color));
+        }
+    }
+    out.sort_unstable_by_key(|s| s.0);
+    out
+}
+
 enum Entry {
     User { user: User, nick: Option<String> },
-    Role { name: String, color: u32 },
+    /// `gradient`: its gradient colours, in servers that show them.
+    Role { name: String, color: u32, gradient: Option<discord::model::RoleColors> },
     Everyone,
     Here,
     Channel { name: String, kind: u8, category: Option<String> },
@@ -156,6 +221,19 @@ enum Entry {
 }
 
 impl Entry {
+    /// How the box shows it once picked: a mention pill (roles, @everyone,
+    /// @here and channels; people go through [`user_insert`]).
+    fn pill(&self) -> Option<PickedMention> {
+        let (sigil, name, color) = match self {
+            Entry::Role { name, color, .. } => ('@', name.as_str(), *color),
+            Entry::Everyone => ('@', "everyone", 0),
+            Entry::Here => ('@', "here", 0),
+            Entry::Channel { name, .. } => ('#', name.as_str(), 0),
+            _ => return None,
+        };
+        Some(PickedMention { sigil, name: name.to_string(), user: None, color })
+    }
+
     /// The text that goes into the message box.
     fn insert(&self) -> String {
         match self {
@@ -180,15 +258,29 @@ impl Entry {
 /// whole word, and code spans are left alone.
 fn replace_names(text: &str, sigil: char, names: &[(String, String)]) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (span, mention) in find_names(text, sigil, names) {
+        out.push_str(&text[at..span.start]);
+        out.push_str(mention);
+        at = span.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Where [`replace_names`] finds its names in `text` (the sigil included),
+/// and the mention each makes.
+fn find_names<'a>(text: &str, sigil: char, names: &'a [(String, String)]) -> Vec<(Range<usize>, &'a str)> {
+    let mut found = Vec::new();
     let mut code = false;
     let mut prev: Option<char> = None;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
         if c == '`' {
             code = !code;
         }
-        if c == sigil && !code && prev.map_or(true, char::is_whitespace) {
-            let after = &rest[1..];
+        if c == sigil && !code && prev.is_none_or(char::is_whitespace) {
+            let after = &text[i + 1..];
             let hit = names
                 .iter()
                 .filter(|(name, _)| {
@@ -198,16 +290,75 @@ fn replace_names(text: &str, sigil: char, names: &[(String, String)]) -> String 
                 })
                 .max_by_key(|(name, _)| name.len());
             if let Some((name, mention)) = hit {
-                out.push_str(mention);
+                let end = i + 1 + name.len();
+                found.push((i..end, mention.as_str()));
                 prev = name.chars().last();
-                rest = &after[name.len()..];
+                i = end;
                 continue;
             }
         }
-        out.push(c);
         prev = Some(c);
-        rest = &rest[c.len_utf8()..];
+        i += c.len_utf8();
     }
+    found
+}
+
+/// The edit box of message `msg`.
+pub(super) fn edit_id(msg: Id) -> egui::Id {
+    egui::Id::new(("edit", msg.0))
+}
+
+/// What `find` makes of `text` at the caret of the text box `id`.
+fn mention_query(ctx: &egui::Context, id: egui::Id, text: &str, find: impl Fn(&str, usize) -> Option<(char, usize, String)>, channel: Id, edit: Option<Id>) -> Option<MentionQuery> {
+    let range = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range())?;
+    let end = range.primary.index;
+    if range.secondary.index != end {
+        return None;
+    }
+    let (sigil, start, query) = find(text, end)?;
+    Some(MentionQuery { channel, edit, sigil, start, end, query })
+}
+
+/// Where the list of `height` goes for an edit box: above it, or below when
+/// there's more room there and it doesn't fit above. Shorter than the room it
+/// has, it scrolls.
+fn list_by_edit(edit: Rect, screen: Rect, height: f32) -> Rect {
+    let (above, below) = (edit.top() - 8.0 - screen.top() - 40.0, screen.bottom() - 8.0 - edit.bottom() - 8.0);
+    let up = above >= height.min(MAX_HEIGHT) || above >= below;
+    let view = height.min(MAX_HEIGHT).min(if up { above } else { below }).max(height.min(ROW));
+    let top = if up { edit.top() - 8.0 - view } else { edit.bottom() + 8.0 };
+    Rect::from_min_size(pos2(edit.left(), top), vec2(edit.width(), view))
+}
+
+/// `content` with each `<@id>`, `<@&id>` and `<#id>` that stands as a word of
+/// its own as the text `name` gives for it ('@', '&' or '#', and the ID).
+fn name_mentions(content: &str, mut name: impl FnMut(char, Id) -> Option<String>) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find('>').unwrap_or(0);
+        let inner = rest.get(1..end).unwrap_or_default();
+        let (sigil, id) = match (inner.strip_prefix("@&"), inner.strip_prefix('@'), inner.strip_prefix('#')) {
+            (Some(id), ..) => ('&', id),
+            (_, Some(id), _) => ('@', id),
+            (.., Some(id)) => ('#', id),
+            _ => (' ', ""),
+        };
+        let alone = out.chars().next_back().is_none_or(char::is_whitespace);
+        match id.parse::<u64>().ok().filter(|_| alone).and_then(|id| name(sigil, Id(id))) {
+            Some(shown) => {
+                out.push_str(&shown);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -353,7 +504,11 @@ impl RustCord {
         };
         let here = rules.here;
         let mut hits: Vec<(f64, String, Entry)> = Vec::new();
+        let show_mode = self.rencord.enabled(rencord::plugins::no_server_emojis::ID).map(|p| p.settings.text("shownEmojis"));
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
+            if show_mode.as_deref().is_some_and(|mode| !rencord::plugins::no_server_emojis::allows_server(mode, here, *gid)) {
+                continue;
+            }
             let Some(g) = self.store.guilds.get(gid) else { continue };
             let usable = |e: &&discord::model::GuildEmoji| rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
             for e in g.guild.emojis.iter().filter(|e| e.available != Some(false) || rules.fake).filter(usable) {
@@ -463,7 +618,8 @@ impl RustCord {
                 .filter_map(|r| Some((rank(&[r.name.as_str()])?, r)))
                 .collect();
             roles.sort_by_key(|(rank, r)| (*rank, -r.position));
-            out.extend(roles.into_iter().take(MAX_ROLES).map(|(_, r)| Entry::Role { name: r.name.clone(), color: r.color }));
+            let styles = g.guild.has_feature("ENHANCED_ROLE_COLORS");
+            out.extend(roles.into_iter().take(MAX_ROLES).map(|(_, r)| Entry::Role { name: r.name.clone(), color: r.color, gradient: r.gradient().filter(|_| styles) }));
         }
         out
     }
@@ -472,18 +628,68 @@ impl RustCord {
     /// "#channel" turned into mentions Discord delivers (`<@id>`, `<@&id>`,
     /// `<#id>`).
     pub fn resolve_mentions(&self, text: &str, ch: Id) -> String {
-        let text = if text.contains('#') {
-            let names: Vec<(String, String)> =
-                self.channel_pool(ch).iter().map(|c| (c.name.clone().unwrap_or_default(), format!("<#{}>", c.id))).collect();
-            replace_names(text, '#', &names)
-        } else {
-            text.to_string()
-        };
+        let text = if text.contains('#') { replace_names(text, '#', &self.channel_names(ch)) } else { text.to_string() };
         let text = text.as_str();
         if !text.contains('@') {
             return text.to_string();
         }
-        let mut names: Vec<(String, String)> = self.mention_pool(ch).iter().map(|(u, _)| (user_tag(u), format!("<@{}>", u.id))).collect();
+        replace_names(text, '@', &self.mention_names(ch))
+    }
+
+    /// What someone picked for a command's text option goes in as (as in the
+    /// message box: [`user_insert`]), with a space after it.
+    pub(super) fn picked_person(&mut self, id: Id, ch: Id) -> Option<String> {
+        let (user, nick) = self.mention_pool(ch).into_iter().find(|(u, _)| u.id == id)?;
+        Some(user_insert(&user, nick.as_deref(), &mut self.compose.picked))
+    }
+
+    /// [`Self::resolve_mentions`] for a command's text: what was picked into it
+    /// (see `CommandOption::named`) comes first, whatever else has the name.
+    pub(super) fn resolve_picked(&self, text: &str, named: &[(char, String, String)], ch: Id) -> String {
+        let mut text = text.to_string();
+        for sigil in ['#', '@'] {
+            let names: Vec<(String, String)> = named.iter().filter(|n| n.0 == sigil).map(|n| (n.1.clone(), n.2.clone())).collect();
+            if !names.is_empty() {
+                text = replace_names(&text, sigil, &names);
+            }
+        }
+        self.resolve_mentions(&text, ch)
+    }
+
+    /// Where `text`'s "@name" and "#channel" are, as `resolve_mentions`
+    /// finds them (byte ranges, in order): what a translation keeps as it is.
+    pub fn mention_spans(&self, text: &str, ch: Id) -> Vec<Range<usize>> {
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        if text.contains('#') {
+            spans.extend(find_names(text, '#', &self.channel_names(ch)).into_iter().map(|(span, _)| span));
+        }
+        if text.contains('@') {
+            spans.extend(find_names(text, '@', &self.mention_names(ch)).into_iter().map(|(span, _)| span));
+        }
+        spans.sort_by_key(|s| s.start);
+        spans
+    }
+
+    /// "#channel" names in `ch` and their mentions.
+    fn channel_names(&self, ch: Id) -> Vec<(String, String)> {
+        self.channel_pool(ch).iter().map(|c| (c.name.clone().unwrap_or_default(), format!("<#{}>", c.id))).collect()
+    }
+
+    /// "@name" names in `ch` (people, roles, @everyone / @here and games
+    /// picked) and their mentions.
+    fn mention_names(&self, ch: Id) -> Vec<(String, String)> {
+        let pool = self.mention_pool(ch);
+        // Display names first (those only one person has): a username as
+        // long wins over one (the last of equal length does), and so does
+        // everything below.
+        let shown: Vec<String> = pool.iter().map(|(u, nick)| shown_name(u, nick.as_deref()).to_lowercase()).collect();
+        let mut names: Vec<(String, String)> = pool
+            .iter()
+            .zip(&shown)
+            .filter(|(_, s)| shown.iter().filter(|o| o == s).count() == 1)
+            .map(|((u, nick), _)| (shown_name(u, nick.as_deref()), format!("<@{}>", u.id)))
+            .collect();
+        names.extend(pool.iter().map(|(u, _)| (user_tag(u), format!("<@{}>", u.id))));
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g));
         if let Some(g) = guild {
             names.extend(g.guild.roles.iter().filter(|r| r.id != g.guild.id).map(|r| (r.name.clone(), format!("<@&{}>", r.id))));
@@ -495,12 +701,81 @@ impl RustCord {
         // Games picked from "@game": Discord's `<@$id>`. (Last: a game
         // picked wins over a name as long.)
         names.extend(self.compose.games.picked.iter().map(|(name, id)| (name.clone(), format!("<@${id}>"))));
-        replace_names(text, '@', &names)
+        // People picked from the list, by the name they went in as (a display
+        // name, or Streamer Mode's "@a…").
+        names.extend(self.compose.picked.iter().filter_map(|p| Some((p.name.clone(), format!("<@{}>", p.user?)))));
+        names
+    }
+
+    /// `content` as the edit box shows it: its mentions by name, as the
+    /// message box has them, which [`Self::resolve_mentions`] makes mentions
+    /// again. Any that wouldn't come back the same stay as they are.
+    pub(crate) fn mentions_by_name(&mut self, content: &str, ch: Id) -> String {
+        if !content.contains("<@") && !content.contains("<#") {
+            return content.to_string();
+        }
+        let pool = self.mention_pool(ch);
+        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g));
+        let roles: Vec<(Id, String, u32)> = guild.map(|g| g.guild.roles.iter().map(|r| (r.id, r.name.clone(), r.color)).collect()).unwrap_or_default();
+        let channels: Vec<(Id, String)> = self.channel_pool(ch).iter().map(|c| (c.id, c.name.clone().unwrap_or_default())).collect();
+        let users = &self.store.users;
+        let picked = &mut self.compose.picked;
+        let text = name_mentions(content, |sigil, id| match sigil {
+            '&' => {
+                let (_, name, color) = roles.iter().find(|r| r.0 == id)?;
+                remember(picked, PickedMention { sigil: '@', name: name.clone(), user: None, color: *color });
+                Some(format!("@{name}"))
+            }
+            '#' => {
+                let (_, name) = channels.iter().find(|c| c.0 == id)?;
+                remember(picked, PickedMention { sigil: '#', name: name.clone(), user: None, color: 0 });
+                Some(format!("#{name}"))
+            }
+            _ => {
+                let known = pool.iter().find(|(u, _)| u.id == id).map(|(u, nick)| (u, nick.as_deref())).or_else(|| users.get(&id).map(|u| (u, None)));
+                let (user, nick) = known?;
+                Some(user_insert(user, nick, picked).trim_end().to_string())
+            }
+        });
+        if self.resolve_mentions(&text, ch) == content {
+            text
+        } else {
+            content.to_string()
+        }
+    }
+
+    /// The message being edited, if its box has the cursor.
+    pub(super) fn focused_edit(&self, ctx: &egui::Context) -> Option<Id> {
+        self.editing.as_ref().map(|e| e.msg).filter(|msg| ctx.memory(|m| m.has_focus(edit_id(*msg))))
+    }
+
+    /// [`Self::mention_keys`] for the edit box, before the messages draw.
+    pub(super) fn edit_mention_keys(&mut self, ui: &egui::Ui, ch: Id) {
+        // (Set again if its message is in view.)
+        if let Some(e) = self.editing.as_mut().filter(|e| e.channel == ch) {
+            e.rect = None;
+        }
+        let edit = self.focused_edit(ui.ctx());
+        if edit.is_some() && self.compose.mention.as_ref().is_some_and(|m| m.edit == edit) {
+            self.take_mention_keys(ui, ch);
+        }
+    }
+
+    /// Note the word at the caret of `ch`'s edit box, once it has drawn.
+    pub(super) fn track_edit_mention(&mut self, ctx: &egui::Context, ch: Id) {
+        let Some(msg) = self.focused_edit(ctx) else { return };
+        let Some(e) = self.editing.as_ref().filter(|e| e.channel == ch) else { return };
+        let now = mention_query(ctx, edit_id(msg), &e.text, |t, c| query_at(t, c).or_else(|| inline_at(t, c)), ch, Some(msg));
+        self.set_mention(now);
     }
 
     /// Arrows / Enter / Tab / Escape for the list, taken before the message
     /// box sees them. True while the list has them.
     pub(super) fn mention_keys(&mut self, ui: &egui::Ui, ch: Id) -> bool {
+        self.compose.mention.as_ref().is_some_and(|m| m.edit.is_none()) && self.take_mention_keys(ui, ch)
+    }
+
+    fn take_mention_keys(&mut self, ui: &egui::Ui, ch: Id) -> bool {
         let Some(m) = self.compose.mention.as_ref().filter(|m| m.channel == ch) else { return false };
         if self.compose.mention_rows == 0 {
             return false;
@@ -527,11 +802,10 @@ impl RustCord {
 
     /// Note the "@word" / "#word" at the message box's caret (once it has drawn).
     pub(super) fn track_mention(&mut self, ctx: &egui::Context, ch: Id, id: egui::Id, draft: &str) {
-        let caret = egui::TextEdit::load_state(ctx, id)
-            .and_then(|s| s.cursor.char_range())
-            .filter(|r| r.primary.index == r.secondary.index)
-            .map(|r| r.primary.index);
-        let now = caret.and_then(|c| reaction_at(draft, c).or_else(|| query_at(draft, c)).or_else(|| inline_at(draft, c)).map(|(sigil, start, query)| MentionQuery { channel: ch, sigil, start, end: c, query }));
+        self.set_mention(mention_query(ctx, id, draft, |t, c| reaction_at(t, c).or_else(|| query_at(t, c)).or_else(|| inline_at(t, c)), ch, None));
+    }
+
+    fn set_mention(&mut self, now: Option<MentionQuery>) {
         // A different word: the highlight goes back to the first match.
         if now != self.compose.mention {
             self.compose.mention_sel = 0;
@@ -541,9 +815,20 @@ impl RustCord {
     }
 
     pub(super) fn mention_list_ui(&mut self, ctx: &egui::Context) {
-        let query = match (self.compose.composer_rect, self.compose.mention.clone()) {
+        // (Beside the edit box when that's where it's typed; the box has to
+        // be in view.)
+        let edit = self.compose.mention.as_ref().and_then(|m| m.edit);
+        let anchor = match edit {
+            // (A click on the list has just taken the cursor from the box.)
+            Some(msg) if self.focused_edit(ctx) == Some(msg) || ctx.input(|i| i.pointer.any_released()) => {
+                self.editing.as_ref().filter(|e| e.msg == msg).and_then(|e| Some((e.channel, e.rect?)))
+            }
+            Some(_) => None,
+            None => self.compose.composer_rect,
+        };
+        let query = match (anchor, self.compose.mention.clone()) {
             // (Not while the emoji, sticker or GIF picker is open, as on Discord.)
-            (Some((ch, rect)), Some(m)) if m.channel == ch && Some(ch) == self.current_channel && self.compose.command.is_none() && self.compose.expression.is_none() => Some((rect, m)),
+            (Some((ch, rect)), Some(m)) if m.channel == ch && (Some(ch) == self.viewport_channel() || Some(ch) == self.split_thread()) && self.compose.command.is_none() && self.compose.expression.is_none() => Some((rect, m)),
             _ => None,
         };
         let Some((composer, m)) = query else {
@@ -584,7 +869,11 @@ impl RustCord {
         if m.sigil == ':' && self.account_proto.bool(&[6, 28]).unwrap_or(false) {
             self.ask_sticker_packs();
         }
-        let entries = self.mention_entries(ch, m.sigil, &m.query);
+        let mut entries = self.mention_entries(ch, m.sigil, &m.query);
+        if edit.is_some() {
+            // (A sticker is a message of its own: nothing to edit in.)
+            entries.retain(|e| !matches!(e, Entry::Sticker(_)));
+        }
         self.compose.mention_rows = entries.len();
         if entries.is_empty() {
             self.compose.mention_pick = false;
@@ -653,8 +942,13 @@ impl RustCord {
             + PAD_BOTTOM
             + if matches!(items.first(), Some(Item::Title(_))) { 0.0 } else { 8.0 };
         // Discord's: at most 490 px, and 120 px short of the window's top.
-        let view = height.min(MAX_HEIGHT.min(ctx.screen_rect().height() - 120.0 - composer.height())).max(height.min(ROW));
-        let rect = Rect::from_min_max(pos2(composer.left() + 8.0, composer.top() - 8.0 - view), pos2(composer.right() - 16.0, composer.top() - 8.0));
+        let screen = ctx.screen_rect();
+        let rect = if edit.is_some() {
+            list_by_edit(composer, screen, height)
+        } else {
+            let view = height.min(MAX_HEIGHT.min(screen.height() - 120.0 - composer.height())).max(height.min(ROW));
+            Rect::from_min_max(pos2(composer.left() + 8.0, composer.top() - 8.0 - view), pos2(composer.right() - 16.0, composer.top() - 8.0))
+        };
         let small = FontId::proportional(12.0);
         // (Arrows and a new query bring the highlighted row into sight.)
         let follow = std::mem::take(&mut self.compose.mention_follow);
@@ -669,7 +963,7 @@ impl RustCord {
             ui.interact(rect, egui::Id::new("mention_list_bg"), Sense::click());
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             lui.set_clip_rect(rect.shrink(1.0));
-            egui::ScrollArea::vertical().id_salt("mention_scroll").max_height(rect.height()).auto_shrink([false, false]).show(&mut lui, |ui| {
+            crate::ui::scroll::vertical().id_salt("mention_scroll").max_height(rect.height()).auto_shrink([false, false]).show(&mut lui, |ui| {
                 let rect = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover()).0;
                 let p = ui.painter().clone();
                 let mut y = rect.top() + if matches!(items.first(), Some(Item::Title(_))) { 0.0 } else { 8.0 };
@@ -770,11 +1064,12 @@ impl RustCord {
                     let (name_x, name, name_color, detail) = match e {
                         Entry::User { user, nick } => {
                             let av = Rect::from_min_size(pos2(row.left() + 8.0, mid - 12.0), vec2(24.0, 24.0));
-                            let shown = nick.as_deref().filter(|n| !n.is_empty()).unwrap_or_else(|| user.display_name());
-                            paint_avatar(ui, av, user.avatar_url(64), shown);
-                            (av.right() + 8.0, shown.to_string(), t.header_primary, user_tag(user))
+                            // (Streamer Mode: Discord's getName, and the tag cut short.)
+                            let shown = nick.as_deref().filter(|n| !n.is_empty()).map_or_else(|| crate::streamer::name(user), std::borrow::Cow::Borrowed);
+                            paint_avatar(ui, av, user.avatar_url(64), &shown);
+                            (av.right() + 8.0, shown.into_owned(), t.header_primary, crate::streamer::tag(user, crate::streamer::Identifiable::Auto))
                         }
-                        Entry::Role { name, color } => {
+                        Entry::Role { name, color, .. } => {
                             let c = if *color == 0 { t.header_primary } else { Color32::from_rgb((*color >> 16) as u8, (*color >> 8) as u8, *color as u8) };
                             (row.left() + 8.0, format!("@{name}"), c, crate::i18n::tr("Notify users with this role who have permission to view this channel.").to_string())
                         }
@@ -793,13 +1088,20 @@ impl RustCord {
                         }
                         Entry::Emoji { name, url, from, .. } => {
                             let ic = Rect::from_min_size(pos2(row.left() + 8.0, mid - 10.0), vec2(20.0, 20.0));
-                            egui::Image::new(url.as_str()).show_loading_spinner(false).paint_at(ui, ic);
+                            super::paint_contained(ui, ic, egui::Image::new(url.as_str()).show_loading_spinner(false));
                             (ic.right() + 8.0, format!(":{name}:"), t.header_primary, from.clone().unwrap_or_default())
                         }
                     };
-                    let name_r = rp.text(pos2(name_x, mid), Align2::LEFT_CENTER, name, FontId::proportional(16.0), name_color);
-                    let detail_clip = Rect::from_min_max(pos2(name_r.right() + 16.0, row.top()), row.max);
-                    p.with_clip_rect(detail_clip).text(pos2(row.right() - 8.0, mid), Align2::RIGHT_CENTER, detail, small.clone(), t.header_secondary);
+                    // (A role with gradient colours shows them, as in Discord's list.)
+                    let gradient = match e {
+                        Entry::Role { gradient: Some(c), .. } => super::role_style::RoleGradient::new(*c, t.light),
+                        _ => None,
+                    };
+                    let name_r = super::role_style::paint_text(&rp, pos2(name_x, mid), Align2::LEFT_CENTER, name, FontId::proportional(16.0), name_color, gradient, false);
+                    // (Cut short at its end: a long one keeps its first words.)
+                    let detail_w = (row.right() - 8.0 - (name_r.right() + 16.0)).max(0.0);
+                    let detail = super::elide_text_emoji(ui, &detail, &small, detail_w);
+                    p.with_clip_rect(row).text(pos2(row.right() - 8.0, mid), Align2::RIGHT_CENTER, detail, small.clone(), t.header_secondary);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         chosen = Some(i);
                     }
@@ -836,27 +1138,42 @@ impl RustCord {
             Entry::Sticker(s) => Some(s.id),
             _ => None,
         };
-        let draft = self.drafts.entry(ch).or_default();
+        let draft = match (edit, self.editing.as_mut()) {
+            (Some(_), Some(e)) => &mut e.text,
+            (Some(_), None) => return,
+            (None, _) => self.drafts.entry(ch).or_default(),
+        };
         let chars: Vec<char> = draft.chars().collect();
         let sigil = if matches!(m.sigil, 'T' | 'G') { '@' } else { m.sigil };
         if m.end > chars.len() || chars.get(m.start) != Some(&sigil) {
             return;
         }
         let mut text: String = chars[..m.start].iter().collect();
-        text.push_str(&entry.insert());
+        match entry {
+            Entry::User { user, nick } => text.push_str(&user_insert(user, nick.as_deref(), &mut self.compose.picked)),
+            _ => {
+                if let Some(pick) = entry.pill() {
+                    remember(&mut self.compose.picked, pick);
+                }
+                text.push_str(&entry.insert());
+            }
+        }
         let caret = text.chars().count();
         // (No second space when one already follows the word.)
         let tail = &chars[m.end..];
         text.extend(tail.iter().skip(usize::from(tail.first() == Some(&' '))));
         *draft = text;
-        let id = egui::Id::new(("composer", ch.0));
+        let id = edit.map_or_else(|| egui::Id::new(("composer", ch.0)), edit_id);
         let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
         st.store(ctx, id);
         self.compose.mention = None;
         self.compose.mention_rows = 0;
         self.compose.mention_sel = 0;
-        self.compose.focus_composer = true;
+        match self.editing.as_mut().filter(|_| edit.is_some()) {
+            Some(e) => e.focus = true,
+            None => self.compose.focus_composer = true,
+        }
         if let Some(e) = used {
             self.use_emoji(&e);
         }
@@ -869,7 +1186,43 @@ impl RustCord {
 
 #[cfg(test)]
 mod tests {
-    use super::{inline_at, query_at, reaction_at, replace_names, whole_word};
+    use super::{find_names, inline_at, list_by_edit, name_mentions, pill_spans, query_at, reaction_at, replace_names, user_insert, whole_word};
+    use crate::features::PickedMention;
+    use discord::model::{Id, User};
+
+    fn person(id: u64, username: &str, display: Option<&str>) -> User {
+        User { id: Id(id), username: username.into(), global_name: display.map(Into::into), ..Default::default() }
+    }
+
+    #[test]
+    fn a_person_picked_goes_in_by_the_name_the_box_shows() {
+        let mut picked = Vec::new();
+        let hum = person(1, "twistedhum", Some("twisted hum"));
+        // A server nickname first, else the display name.
+        assert_eq!(user_insert(&hum, Some("Hum"), &mut picked), "@Hum ");
+        assert_eq!(user_insert(&hum, None, &mut picked), "@twisted hum ");
+        assert_eq!(picked.last(), Some(&PickedMention { sigil: '@', name: "twisted hum".into(), user: Some(Id(1)), color: 0 }));
+        // Someone else with that name goes in by their username instead.
+        let other = person(2, "otherhum", Some("twisted hum"));
+        assert_eq!(user_insert(&other, None, &mut picked), "@otherhum ");
+        // A name that would be @everyone goes in as the raw mention.
+        let everyone = person(3, "everyone", Some("everyone"));
+        assert_eq!(user_insert(&everyone, None, &mut picked), "<@3> ");
+    }
+
+    #[test]
+    fn what_was_picked_shows_as_pills_where_it_is_whole() {
+        let picked = vec![
+            PickedMention { sigil: '@', name: "twisted hum".into(), user: Some(Id(1)), color: 0 },
+            PickedMention { sigil: '@', name: "Mods".into(), user: None, color: 0xff0000 },
+            PickedMention { sigil: '#', name: "general".into(), user: None, color: 0 },
+        ];
+        // (Char positions: the emoji is one char before the pill.)
+        assert_eq!(pill_spans("\u{1F600} @twisted hum hi @Mods, #general", &picked), vec![(2, 12, 0), (18, 5, 0xff0000), (25, 8, 0)]);
+        // Not inside another word or name, nor in code.
+        assert_eq!(pill_spans("@twisted humming a@Mods `@Mods`", &picked), Vec::new());
+        assert!(pill_spans("@twisted hum", &[]).is_empty());
+    }
 
     #[test]
     fn plus_colon_at_the_start_asks_for_a_reaction() {
@@ -928,6 +1281,42 @@ mod tests {
         assert_eq!(inline_at("@timer", 6), None);
     }
 
+    /// Editing a message shows "@name" for `<@id>`, and saving turns it back.
+    #[test]
+    fn an_edited_message_shows_its_mentions_by_name() {
+        let names = |sigil: char, id: discord::model::Id| match (sigil, id.0) {
+            ('@', 5) => Some("@Ana Lee".to_string()),
+            ('&', 6) => Some("@Mods".to_string()),
+            ('#', 7) => Some("#général".to_string()),
+            _ => None,
+        };
+        let sent = "hi <@5>, ask <@&6> in <#7> or <@9> <:a:5> 1 < 2 x<@5>";
+        let shown = name_mentions(sent, names);
+        assert_eq!(shown, "hi @Ana Lee, ask @Mods in #général or <@9> <:a:5> 1 < 2 x<@5>");
+        let back = |text: &str| {
+            let text = replace_names(text, '@', &[("Ana Lee".into(), "<@5>".into()), ("Mods".into(), "<@&6>".into())]);
+            replace_names(&text, '#', &[("général".into(), "<#7>".into())])
+        };
+        assert_eq!(back(&shown), sent);
+        assert_eq!(name_mentions("<", names), "<");
+        assert_eq!(name_mentions("a <@5", names), "a <@5");
+    }
+
+    /// The list for a message being edited stays on screen, wherever it is.
+    #[test]
+    fn the_list_beside_an_edit_box_stays_in_the_window() {
+        use eframe::egui::{pos2, vec2, Rect};
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let low = Rect::from_min_size(pos2(300.0, 600.0), vec2(600.0, 40.0));
+        assert_eq!(list_by_edit(low, screen, 200.0), Rect::from_min_max(pos2(300.0, 392.0), pos2(900.0, 592.0)));
+        let high = Rect::from_min_size(pos2(300.0, 60.0), vec2(600.0, 40.0));
+        assert_eq!(list_by_edit(high, screen, 200.0), Rect::from_min_max(pos2(300.0, 108.0), pos2(900.0, 308.0)));
+        for y in (40..660).step_by(20) {
+            let r = list_by_edit(Rect::from_min_size(pos2(300.0, y as f32), vec2(600.0, 40.0)), screen, 900.0);
+            assert!(screen.contains_rect(r) && r.height() >= 200.0, "{y}: {r:?}");
+        }
+    }
+
     #[test]
     fn typed_names_become_mentions() {
         let names = vec![
@@ -945,5 +1334,13 @@ mod tests {
         assert_eq!(replace_names("<@1> @everyone @nobody", '@', &names), "<@1> @everyone @nobody");
         let channels = vec![("general".to_string(), "<#7>".to_string()), ("general-chat".to_string(), "<#8>".to_string())];
         assert_eq!(replace_names("go to #general or #general-chat, not a#general", '#', &channels), "go to <#7> or <#8>, not a#general");
+    }
+
+    #[test]
+    fn typed_names_are_found_where_they_are() {
+        let names = vec![("Mod Team".to_string(), "<@&3>".to_string()), ("élan".to_string(), "<@5>".to_string())];
+        let text = "olá @Mod Team e @élan, `@élan`";
+        let spans: Vec<_> = find_names(text, '@', &names).into_iter().map(|(s, m)| (&text[s], m)).collect();
+        assert_eq!(spans, [("@Mod Team", "<@&3>"), ("@élan", "<@5>")]);
     }
 }

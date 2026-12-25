@@ -1,30 +1,43 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ansi;
 mod accounts;
 mod apex;
 mod app;
+mod app_links;
 mod cache;
 mod clipboard;
 mod i18n;
+mod keybinds;
+mod music_rich_presence;
 mod quest_video;
 mod registry;
+mod release_notes;
 mod rgb;
 mod rpc;
+mod rtc_regions;
+mod soundcloud;
 mod saved;
 mod sensitive;
+mod social_watch;
 mod tray;
+mod typing_signal;
 mod voice_call;
+mod voice_message;
 mod camera;
 mod golive;
 mod audio;
 mod autostart;
 mod backdrop;
 mod backend;
+mod better_sessions;
 mod browser_locale;
+mod compress;
 mod dates;
 mod decompress;
 mod demo;
 mod diagnostics;
+mod discord_fonts;
 mod emoji;
 mod emoji_data;
 mod features;
@@ -36,7 +49,6 @@ mod memprof;
 mod embed_view;
 mod video_player;
 mod net_images;
-#[cfg(windows)]
 mod overlay;
 mod lottie;
 mod palette;
@@ -44,6 +56,7 @@ mod paths;
 mod presence;
 mod shortcodes;
 mod spellcheck;
+mod hibernate;
 mod highlight;
 mod invites;
 mod hotkey;
@@ -52,6 +65,7 @@ mod linux;
 mod markdown;
 mod media_copy;
 mod store;
+mod streamer;
 mod style;
 mod svg;
 mod system_fonts;
@@ -61,8 +75,14 @@ mod translate;
 mod ui;
 mod updater;
 mod video;
+mod wallpaper_filter;
 mod window_frame;
+mod window_buttons;
 mod window_place;
+#[cfg(windows)]
+mod window_resize;
+
+const MIN_WINDOW_SIZE: [f32; 2] = [940.0, 560.0];
 
 use eframe::egui;
 
@@ -77,6 +97,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: memprof::Prof = memprof::Prof;
 
 /// Window / taskbar icon: the blurple "R" (the .exe gets it from rustcord.rc).
+#[cfg(not(target_os = "macos"))]
 fn app_icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
         Ok(img) => {
@@ -85,6 +106,13 @@ fn app_icon() -> egui::IconData {
         }
         Err(_) => egui::IconData::default(),
     }
+}
+
+// Keep the bundle's RustCord.icns in the Dock. An empty icon tells eframe
+// to leave it alone, while omitting the icon installs eframe's default.
+#[cfg(target_os = "macos")]
+fn app_icon() -> egui::IconData {
+    egui::IconData::default()
 }
 
 fn main() -> eframe::Result<()> {
@@ -113,6 +141,14 @@ fn main() -> eframe::Result<()> {
     {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if app::single_instance()
+        && !std::env::args().any(|a| a == app::REPLACE_RUNNING)
+        && !autostart::started_minimized()
+        && linux::ask_other_to_show()
+    {
+        return Ok(());
+    }
     diagnostics::tune_allocator();
     diagnostics::init();
     #[cfg(target_os = "linux")]
@@ -131,7 +167,7 @@ fn main() -> eframe::Result<()> {
         // Linux: matches rustcord.desktop, so the dock shows RustCord's icon.
         .with_app_id("rustcord")
         .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([940.0, 560.0])
+        .with_min_inner_size(MIN_WINDOW_SIZE)
         .with_icon(app_icon())
         // Started at sign-in with "Start RustCord minimized": shown without
         // taking the focus, on its way to the tray (see `RustCord::update`).
@@ -143,6 +179,13 @@ fn main() -> eframe::Result<()> {
     let viewport = viewport.with_decorations(cfg!(windows) && features::windows_title_bar(paths::config_dir().as_deref()));
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    // (Windows' can turn see-through at any time, see backdrop.rs.)
+    #[cfg(not(windows))]
+    let viewport = {
+        let clear = features::window_transparency_on(paths::config_dir().as_deref());
+        backdrop::MADE_TRANSPARENT.store(clear, std::sync::atomic::Ordering::Relaxed);
+        viewport.with_transparent(clear)
+    };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     // Dev aid: RUSTCORD_DEV_DISPLAY_HZ=200 paces frames as on a 200 Hz
     // screen, whatever screen the (test) window is on.

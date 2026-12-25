@@ -207,11 +207,11 @@ impl RustCord {
     /// "Alex is asking to join your Minecraft party" and the like.
     fn join_request_line(&self, m: &Message, game: &str) -> String {
         if Some(m.author.id) != self.store.me_id() {
-            return trf("{username} is asking to join your {game} party", &[("username", &m.author.display_name()), ("game", &game)]);
+            return trf("{username} is asking to join your {game} party", &[("username", &crate::streamer::name(&m.author)), ("game", &game)]);
         }
         let dm = self.store.channels.get(&m.channel_id).filter(|c| c.kind == discord::model::channel_kind::DM);
         match dm.and_then(|c| c.recipients.first()) {
-            Some(u) => trf("You are asking to join {username}'s {game} party", &[("username", &u.display_name()), ("game", &game)]),
+            Some(u) => trf("You are asking to join {username}'s {game} party", &[("username", &crate::streamer::name(u)), ("game", &game)]),
             None => trf("You are asking to join a {game} party", &[("game", &game)]),
         }
     }
@@ -433,7 +433,7 @@ impl RustCord {
         let pic = Rect::from_min_size(pos2(x, row_top + 1.0), vec2(32.0, 32.0));
         ui.painter().rect_filled(pic, 8.0, Color32::from_black_alpha(163));
         if let Some(u) = &icon {
-            egui::Image::new(u.clone()).rounding(8.0).paint_at(ui, pic);
+            super::paint_cover(ui, pic, u, Rounding::same(8.0));
         }
         ui.painter().rect_stroke(pic.shrink(0.5), 8.0, Stroke::new(1.0_f32, Color32::from_black_alpha(51)));
         let tx = pic.right() + 8.0;

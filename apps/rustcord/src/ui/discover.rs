@@ -18,7 +18,7 @@ use crate::i18n::{tr, trf};
 use crate::store::Store;
 use crate::style::{bold_font, icon, medium, Theme};
 use discord::model::Id;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, TextEdit, TopBottomPanel, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Pos2, Rect, Sense, Stroke, TextEdit, TopBottomPanel, Ui};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -95,7 +95,7 @@ fn parse(v: &Value, px: f32) -> Vec<Server> {
                 id,
                 name: g["name"].as_str()?.to_string(),
                 description: g["description"].as_str().unwrap_or_default().replace('\n', " "),
-                icon: g["icon"].as_str().map(|h| format!("https://cdn.discordapp.com/icons/{id}/{h}.png?size={icon}")),
+                icon: g["icon"].as_str().map(|h| format!("https://cdn.discordapp.com/icons/{id}/{h}.{}?size={icon}", discord::model::image_extension(h))),
                 // (Without a discovery splash Discord shows a picture of its own.)
                 splash: g["discovery_splash"].as_str().map(|h| format!("https://cdn.discordapp.com/discovery-splashes/{id}/{h}.jpg?size={splash}")),
                 online: g["approximate_presence_count"].as_u64(),
@@ -293,7 +293,7 @@ impl RustCord {
         let searching = d.search.as_ref().is_some_and(|s| self.api_busy(&s.tag));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body), |ui| {
             let salt = ("discover_page", d.tab, d.search.as_ref().map(|s| s.tag.clone()));
-            ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| match &d.search {
+            crate::ui::scroll::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| match &d.search {
                 Some(s) => (open, more) = search_page(ui, &t, s, searching, opening),
                 None => open = tab_page(ui, &t, &TABS[d.tab], self.discovery.lists[d.tab].as_ref(), opening),
             });
@@ -812,7 +812,8 @@ fn server_card(ui: &mut Ui, t: &Theme, rect: Rect, s: &Server, opening: bool) ->
     // The icon in a squircle ringed in the card's colour, or its initials.
     let icon_r = Rect::from_min_size(pos2(rect.left() + 16.0, banner.bottom() - 28.0), vec2(48.0, 48.0));
     super::fill_squircle(ui.painter(), icon_r.expand(4.0), bg);
-    if !s.icon.as_deref().is_some_and(|url| super::paint_squircle_image(ui, icon_r, url)) {
+    let icon = s.icon.as_deref().map(|url| super::anim_if(url, super::animating() && resp.hovered()));
+    if !icon.as_deref().is_some_and(|url| super::paint_squircle_image(ui, icon_r, url)) {
         super::fill_squircle(ui.painter(), icon_r, t.bg_tertiary);
         ui.painter().with_clip_rect(icon_r).text(icon_r.center(), Align2::CENTER_CENTER, super::acronym(&s.name), medium(16.0), t.header_primary);
     }
@@ -899,6 +900,15 @@ mod tests {
         assert_eq!(s.splash.as_deref(), Some("https://cdn.discordapp.com/discovery-splashes/1/s.jpg?size=300"));
         assert_eq!(s.icon.as_deref(), Some("https://cdn.discordapp.com/icons/1/abc.png?size=48"));
         assert!(parse(&json!({}), 1.0).is_empty());
+    }
+
+    #[test]
+    fn animated_server_icons_use_gif_urls() {
+        let v = json!({ "guilds": [{ "id": "1", "name": "Animated", "icon": "a_abc" }] });
+        assert_eq!(
+            parse(&v, 1.0)[0].icon.as_deref(),
+            Some("https://cdn.discordapp.com/icons/1/a_abc.gif?size=48")
+        );
     }
 
     #[test]

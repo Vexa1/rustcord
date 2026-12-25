@@ -1,5 +1,5 @@
 {
-    "version": "0.4.49",
+    "version": "0.4.58",
     "description": "A lightweight, native Discord client written in Rust (unofficial)",
     "homepage": "https://github.com/VRonGitHub/RustCord",
     "license": {
@@ -9,8 +9,8 @@
     "notes": "Scoop keeps RustCord up to date (scoop update rustcord); a copy installed this way doesn't update itself.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/VRonGitHub/RustCord/releases/download/v0.4.49/RustCordSetup-0.4.49.exe#/dl.zip",
-            "hash": "dc81cf7d5218f707fd609442c23b28ac737a2db6625329c9c65b41da177cf681"
+            "url": "https://github.com/VRonGitHub/RustCord/releases/download/v0.4.58/RustCordSetup-0.4.58.exe#/dl.zip",
+            "hash": "234b28165345e8a8df62bdcff8acfea2acdaa3a17b56d61faec941ad40bc48cc"
         }
     },
     "pre_install": "Remove-Item \"$dir\\rustcord-uninstall.exe\" -ErrorAction SilentlyContinue",

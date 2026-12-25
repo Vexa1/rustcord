@@ -43,7 +43,8 @@ struct FavMenu {
 
 /// The menu is open: the picker under it leaves presses and Esc to it.
 pub fn menu_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<FavMenu>(egui::Id::new(MENU)).is_some())
+    let id = egui::Id::new((MENU, ctx.viewport_id()));
+    ctx.data(|d| d.get_temp::<FavMenu>(id).is_some())
 }
 
 /// Right-clicked in a picker (`resp` a cell): its menu opens at the pointer.
@@ -54,16 +55,18 @@ pub fn context_click(resp: &egui::Response, target: impl FnOnce() -> FavTarget) 
     let at = resp.ctx.input(|i| i.pointer.interact_pos()).unwrap_or(resp.rect.center());
     let opened = resp.ctx.cumulative_pass_nr();
     let menu = FavMenu { at, opened, target: target() };
-    resp.ctx.data_mut(|d| d.insert_temp(egui::Id::new(MENU), menu));
+    let id = egui::Id::new((MENU, resp.ctx.viewport_id()));
+    resp.ctx.data_mut(|d| d.insert_temp(id, menu));
 }
 
 impl RustCord {
     /// The picker's right-click menu, if one is open.
     pub fn picker_favorites_menu_ui(&mut self, ctx: &egui::Context) {
-        let Some(menu) = ctx.data(|d| d.get_temp::<FavMenu>(egui::Id::new(MENU))) else { return };
+        let id = egui::Id::new((MENU, ctx.viewport_id()));
+        let Some(menu) = ctx.data(|d| d.get_temp::<FavMenu>(id)) else { return };
         // (Gone with the picker.)
         if self.compose.expression.is_none() && self.emoji_picker.is_none() {
-            ctx.data_mut(|d| d.remove::<FavMenu>(egui::Id::new(MENU)));
+            ctx.data_mut(|d| d.remove::<FavMenu>(id));
             return;
         }
         let t = self.theme.clone();
@@ -73,6 +76,8 @@ impl RustCord {
             FavTarget::Sticker(id) => frecency.map(|f| f.favorite_stickers.contains(id)),
         };
         let dev = self.developer_mode();
+        let copy_markdown = self.rencord.enabled(rencord::plugins::copy_emoji_markdown::ID).map(|p| p.settings.bool("copyUnicode"));
+        let has_markdown = copy_markdown.is_some() && matches!(&menu.target, FavTarget::Emoji { custom: Some(_), .. } | FavTarget::Emoji { unicode: Some(_), .. });
         let (mut toggle, mut copy) = (false, None);
         let area = egui::Area::new(egui::Id::new(MENU)).order(Order::Tooltip).fixed_pos(menu.at).constrain(true).show(ctx, |ui| {
             super::ctx_menu_frame(&t).show(ui, |ui| {
@@ -88,6 +93,16 @@ impl RustCord {
                         (true, true) => "Unfavorite Sticker",
                     };
                     toggle = super::ctx_row(ui, &t, Some(icon::STAR), label, None, false, !self.api_busy("expr:fav")).clicked();
+                }
+                if let Some(unicode) = copy_markdown {
+                    if has_markdown && super::ctx_row(ui, &t, None, "Copy Emoji Markdown", None, false, true).clicked() {
+                        use rencord::plugins::copy_emoji_markdown as markup;
+                        copy = match &menu.target {
+                            FavTarget::Emoji { custom: Some((id, name, animated)), .. } => Some(markup::custom(name, *id, *animated)),
+                            FavTarget::Emoji { key, unicode: Some(emoji), .. } => Some(markup::standard(key, emoji, unicode)),
+                            _ => None,
+                        };
+                    }
                 }
                 if dev {
                     let shift = ui.input(|i| i.modifiers.shift);
@@ -116,7 +131,7 @@ impl RustCord {
         let frame = ctx.cumulative_pass_nr();
         let away = frame > menu.opened + 1 && (area.response.clicked_elsewhere() || ctx.input(|i| i.pointer.secondary_clicked() && !area.response.rect.contains(i.pointer.interact_pos().unwrap_or_default())));
         // (Discord: an empty menu doesn't open.)
-        let empty = favourite.is_none() && !dev;
+        let empty = favourite.is_none() && !dev && !has_markdown;
         let copied = copy.is_some();
         if let Some(text) = copy {
             ctx.copy_text(text);
@@ -130,9 +145,9 @@ impl RustCord {
         }
         let closed = toggle || copied || away || empty || ctx.input(|i| i.key_pressed(Key::Escape));
         // (A newer right-click replaced it: keep that one.)
-        let replaced = ctx.data(|d| d.get_temp::<FavMenu>(egui::Id::new(MENU))).is_some_and(|m| m.opened != menu.opened);
+        let replaced = ctx.data(|d| d.get_temp::<FavMenu>(id)).is_some_and(|m| m.opened != menu.opened);
         if closed && !replaced {
-            ctx.data_mut(|d| d.remove::<FavMenu>(egui::Id::new(MENU)));
+            ctx.data_mut(|d| d.remove::<FavMenu>(id));
         }
     }
 
@@ -146,16 +161,26 @@ impl RustCord {
         let known = self.all_guilds_known();
         let Some(f) = self.compose.frecency.as_mut() else { return };
         let patch = match &edit {
-            FavEdit::Gif(gif, add) => match discord::settings_proto::encode_favorite_gif_patch(f, gif, *add) {
-                Ok(p) => {
-                    f.set_favorite_gif(gif, *add);
-                    p
-                }
-                Err(e) => {
-                    self.toast(crate::i18n::trf("Couldn't update your favourite GIFs: {error}", &[("error", &e)]), true);
+            FavEdit::Gif(gif, add) => {
+                if *add && !f.favorite_gif_fits(gif) {
+                    self.gif_favorites_full();
                     return;
                 }
-            },
+                match discord::settings_proto::encode_favorite_gif_patch(f, gif, *add) {
+                    Ok(p) => {
+                        f.set_favorite_gif(gif, *add);
+                        // (Discord's GIF button makes a little fuss about it.)
+                        if *add && !retried {
+                            super::gif_star::note_added(&self.ctx);
+                        }
+                        p
+                    }
+                    Err(e) => {
+                        self.toast(crate::i18n::trf("Couldn't update your favourite GIFs: {error}", &[("error", &e)]), true);
+                        return;
+                    }
+                }
+            }
             FavEdit::Emoji(key, add) => {
                 let mut list = f.favorite_emoji.clone();
                 // (Discord drops favourites that no longer exist when it
@@ -210,6 +235,12 @@ impl RustCord {
     fn favorites_full(&mut self) {
         let body = crate::i18n::trf("You cannot have more than {count} favorites.", &[("count", &MAX_FAVORITES)]);
         self.toast(format!("{} {body}", crate::i18n::tr("Oh no!")), true);
+    }
+
+    /// Discord's answer when the favourite GIFs would grow past its limit
+    /// (see [`discord::settings_proto::MAX_FAVORITE_GIFS_BYTES`]).
+    fn gif_favorites_full(&mut self) {
+        self.toast(format!("{} {}", crate::i18n::tr("Oh no!"), crate::i18n::tr("You cannot have more favourites.")), true);
     }
 }
 

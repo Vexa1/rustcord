@@ -797,9 +797,9 @@ impl RustCord {
         let x = rect.center().x;
         let mut y = rect.center().y - h / 2.0;
         let icon = Rect::from_min_size(pos2(x - 67.5, y), vec2(135.0, 135.0));
-        match &guild.icon {
-            Some(hash) => {
-                egui::Image::new(format!("https://cdn.discordapp.com/icons/{g}/{hash}.png?size=160")).rounding(42.0).show_loading_spinner(false).paint_at(ui, icon);
+        match crate::ui::guild_icon_uri(guild, 160) {
+            Some(url) => {
+                egui::Image::new(url).rounding(42.0).show_loading_spinner(false).paint_at(ui, icon);
             }
             None => {
                 ui.painter().rect_filled(icon, 42.0, t.bg_primary);
@@ -856,7 +856,7 @@ impl RustCord {
         let view = Rect::from_min_max(boxr.min, pos2(boxr.right(), nav.top()));
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(view).layout(egui::Layout::top_down(Align::Min)));
         inner.set_clip_rect(view.intersect(ui.clip_rect()));
-        egui::ScrollArea::vertical().id_salt(("onboarding-question", g, p.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
+        crate::ui::scroll::vertical().id_salt(("onboarding-question", g, p.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
             egui::Frame::none().inner_margin(prompt_margin(ui)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let w = ui.available_width();
@@ -919,7 +919,7 @@ impl RustCord {
         inner.set_clip_rect(view.intersect(ui.clip_rect()));
         let message = Message { guild_id: Some(g), ..Default::default() };
         // (A new version of the rules starts at the top again.)
-        egui::ScrollArea::vertical().id_salt(("onboarding-rules", g, &rules.version)).auto_shrink([false, false]).show(&mut inner, |ui| {
+        crate::ui::scroll::vertical().id_salt(("onboarding-rules", g, &rules.version)).auto_shrink([false, false]).show(&mut inner, |ui| {
             egui::Frame::none().inner_margin(prompt_margin(ui)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let w = ui.available_width();
@@ -1029,7 +1029,7 @@ fn options(ui: &mut Ui, t: &Theme, pi: usize, p: &Prompt, flow: &Flow, counts: O
         p.rect_stroke(r.shrink(0.5), 12.0, Stroke::new(1.0_f32, edge));
         let mut x = r.left() + 17.0;
         if let Some(src) = &o.image {
-            egui::Image::new(src.as_str()).show_loading_spinner(false).paint_at(ui, Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(22.0, 22.0)));
+            super::super::paint_contained(ui, Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(22.0, 22.0)), egui::Image::new(src.as_str()).show_loading_spinner(false));
             x += 34.0;
         }
         let words = title.size().y + detail.as_ref().map_or(0.0, |d| 4.0 + d.size().y);

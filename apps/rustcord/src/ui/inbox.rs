@@ -23,7 +23,7 @@ use crate::store::{ChannelRow, Store};
 use crate::style::{bold, bold_font, icon, icon_font, overlay, Theme};
 use chrono::{DateTime, Local, Utc};
 use discord::model::{channel_kind, Id, Message};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Frame, Key, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Frame, Key, Margin, Order, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Ui};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -436,7 +436,9 @@ impl RustCord {
                     self.saved.upsert(s);
                 }
                 let _ = (channel, message);
-                self.toast(crate::i18n::tr(if reminder { "Reminder added." } else { "Bookmark added. For your eyes only." }), false);
+                // Discord says so under the Inbox button, not in a toast.
+                let (text, icon) = if reminder { ("Reminder added.", super::toast::NoticeIcon::Clock) } else { ("Bookmark added. For your eyes only.", super::toast::NoticeIcon::Bookmark) };
+                self.inbox_notice(crate::i18n::tr(text), icon);
             } else if body["code"].as_u64() == Some(crate::saved::TOO_MANY_SAVED_MESSAGES) {
                 self.saved_limit = Some(reminder);
             } else {
@@ -448,7 +450,8 @@ impl RustCord {
             match result {
                 Ok(_) => {
                     self.saved.remove(channel, message);
-                    self.toast(crate::i18n::tr(if reminder { "Reminder removed." } else { "Bookmark removed." }), false);
+                    let (text, icon) = if reminder { ("Reminder removed.", super::toast::NoticeIcon::Clock) } else { ("Bookmark removed.", super::toast::NoticeIcon::Bookmark) };
+                    self.inbox_notice(crate::i18n::tr(text), icon);
                 }
                 Err(e) => self.toast(e, true),
             }
@@ -470,9 +473,8 @@ impl RustCord {
                     if let Some(Some(Ok(list))) = self.inbox.as_mut().map(|ib| ib.scheduled.as_mut()) {
                         list.retain(|s| s.id != id);
                     }
-                    if cancel {
-                        self.toast(crate::i18n::tr("Successfully canceled the message."), false);
-                    }
+                    let text = if cancel { "Successfully canceled the message." } else { "Message sent." };
+                    self.inbox_notice(crate::i18n::tr(text), super::toast::NoticeIcon::Clock);
                 }
                 Err(e) => {
                     let what = if cancel { "Failed to cancel scheduled message. {error}" } else { "Failed to send scheduled message. {error}" };
@@ -490,9 +492,9 @@ impl RustCord {
                             *slot = new;
                         }
                     }
-                    self.toast(crate::i18n::tr("Scheduled message updated"), false);
+                    self.inbox_notice(crate::i18n::tr("Scheduled message updated"), super::toast::NoticeIcon::Clock);
                 }
-                Err(e) => self.toast(e, true),
+                Err(e) => self.toast(crate::i18n::trf("Failed to update message. {error}", &[("error", &e)]), true),
             }
             return;
         }
@@ -535,8 +537,8 @@ impl RustCord {
             let who = self.store.name_in(guild, Some(s.channel_id), &m.author);
             let text = self.readable_mentions(guild, s.channel_id, &m.content);
             let body = if text.trim().is_empty() { crate::i18n::tr("Sent an attachment").to_string() } else { format!("{who}: {text}") };
-            self.notified = Some((guild, s.channel_id));
-            crate::tray::notify(crate::i18n::tr("⏰ Reminder Due"), &body);
+            let target = crate::tray::NotificationTarget { account: self.account, guild, channel: s.channel_id };
+            crate::tray::notify(crate::tray::Notification { title: crate::i18n::tr("⏰ Reminder Due").to_string(), text: body, avatar: None, target: Some(target) });
         }
         if let Some(w) = wait {
             self.ctx.request_repaint_after(w.min(std::time::Duration::from_secs(3600)) + std::time::Duration::from_millis(50));
@@ -568,7 +570,7 @@ impl RustCord {
     fn unread_cards(&self) -> Vec<UnreadCard> {
         let collapsed: HashSet<Id> = self.account_proto.inbox_collapsed().into_iter().map(|(_, c)| c).collect();
         let mut out = Vec::new();
-        for dm in self.store.dm_list() {
+        for dm in self.store.dm_list().iter().copied() {
             self.unread_card(&mut out, None, dm, &collapsed);
         }
         let mut guilds: Vec<Id> = self.store.folders.iter().flat_map(|f| f.guild_ids.iter().copied()).filter(|g| self.store.guilds.contains_key(g)).collect();
@@ -757,7 +759,7 @@ impl RustCord {
                         x -= 32.0;
                         let r = Rect::from_min_size(pos2(x, mid - 16.0), vec2(32.0, 32.0));
                         x -= 8.0;
-                        let resp = ui.put(r, |ui: &mut Ui| icon_button(ui, &t, glyph.unwrap_or(""), Size::Sm, tip)).on_hover_text(crate::i18n::tr(tip));
+                        let resp = super::put_over(ui, r, |ui: &mut Ui| icon_button(ui, &t, glyph.unwrap_or(""), Size::Sm, tip)).on_hover_text(crate::i18n::tr(tip));
                         (resp, r)
                     };
                     let (fr, rr) = button(ui, Some(icon::FRIENDS), "View Friend Requests");
@@ -800,7 +802,7 @@ impl RustCord {
                         }
                     }
                     ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0_f32, t.border_subtle));
-                    let out = ScrollArea::vertical().id_salt(("inbox_scroll", tab_index(tab))).max_height(512.0).min_scrolled_height(512.0).auto_shrink([false, false]).show(ui, |ui| {
+                    let out = crate::ui::scroll::vertical().id_salt(("inbox_scroll", tab_index(tab))).max_height(512.0).min_scrolled_height(512.0).auto_shrink([false, false]).show(ui, |ui| {
                         Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 16.0, bottom: 0.0 }).show(ui, |ui| {
                             ui.set_width(528.0);
                             match tab {
@@ -1130,7 +1132,7 @@ impl RustCord {
         }
         for (i, (glyph, tip)) in buttons.iter().enumerate() {
             let r = Rect::from_min_size(pos2(h.right() - 12.0 - (buttons.len() - i) as f32 * 40.0 + 8.0, h.center().y - 16.0), vec2(32.0, 32.0));
-            let resp = ui.put(r, |ui: &mut Ui| card_button(ui, t, glyph, tip));
+            let resp = super::put_over(ui, r, |ui: &mut Ui| card_button(ui, t, glyph, tip));
             if glyph.is_empty() {
                 paint_double_check(ui.painter(), r.center(), if resp.hovered() { t.interactive_hover } else { t.interactive_normal });
             }
@@ -1368,7 +1370,7 @@ impl RustCord {
                     let text = if reminder { "A message you set a reminder for could not be found." } else { "A message you bookmarked could not be found." };
                     ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr(text), bold_font(14.0), t.header_primary);
                     let b = Rect::from_min_size(pos2(r.right() - 44.0, r.center().y - 16.0), vec2(32.0, 32.0));
-                    if ui.put(b, |ui: &mut Ui| card_button(ui, t, icon::CLOSE, if reminder { "Remove Reminder" } else { "Remove Bookmark" })).clicked() {
+                    if super::put_over(ui, b, |ui: &mut Ui| card_button(ui, t, icon::CLOSE, if reminder { "Remove Reminder" } else { "Remove Bookmark" })).clicked() {
                         todo.push(Do::Unsave(s.channel_id, s.message_id));
                     }
                 }
@@ -1486,7 +1488,7 @@ impl RustCord {
                 if start {
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
                     let p = ui.painter_at(row);
-                    let name = p.text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, self.author_name(m), crate::style::medium(16.0), self.name_color(m));
+                    let name = super::role_style::paint_text(&p, pos2(row.left(), row.center().y), Align2::LEFT_CENTER, self.author_name(m), crate::style::medium(16.0), self.name_color(m), self.name_gradient(m), false);
                     p.text(pos2(name.right() + 4.0, row.center().y + 1.0), Align2::LEFT_CENTER, format_timestamp(&m.timestamp), crate::style::medium(12.0), t.text_muted);
                 }
                 if !m.content.is_empty() {

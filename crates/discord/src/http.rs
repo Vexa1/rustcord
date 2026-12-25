@@ -4,7 +4,7 @@
 //! names (see `fingerprint::browser_emulation`); everything else goes through
 //! an ordinary client.
 
-use crate::model::{Gif, GuildProfile, Id, Message, OutgoingMessage, ReactionEmoji, Upload, UploadData, User, UserProfile};
+use crate::model::{Gif, GuildProfile, Id, Message, OutgoingMessage, ReactionEmoji, Upload, UploadData, User, UserProfile, VoiceMessageMeta};
 use crate::{guard, ratelimit, reqlog};
 use anyhow::{anyhow, Result};
 use reqwest::{Method, StatusCode};
@@ -49,7 +49,7 @@ impl ApiError {
 #[derive(Clone)]
 pub struct Http {
     /// Talks to discord.com with the web client's headers, over the
-    /// browser's TLS handshake and HTTP/2 settings.
+    /// browser's TLS handshake (see [`discord_client`]).
     client: wreq::Client,
     /// Plain client for everything else (CDN downloads, themes): no Discord headers.
     plain: reqwest::Client,
@@ -232,10 +232,12 @@ pub fn url_encode(s: &str) -> String {
         .collect()
 }
 
-/// The clip format RustCord asks the GIF picker for. Discord web asks for
-/// `webm` (its Linux app for `tinywebp`); RustCord decodes MP4 with Windows'
-/// own decoder and has no WebM (VP9) decoder.
+// Only Windows and Linux can decode MP4 clips and their poster frames.
+// The image decoder handles GIFs on every platform.
+#[cfg(any(windows, target_os = "linux"))]
 const GIF_FORMAT: &str = "mp4";
+#[cfg(not(any(windows, target_os = "linux")))]
+const GIF_FORMAT: &str = "gif";
 
 /// The GIF picker's first page, the way Discord web asks for it when the
 /// picker opens: its categories, and in `gifs[0]` the clip on the "Trending
@@ -635,8 +637,8 @@ fn discord_headers() -> reqwest::header::HeaderMap {
     h
 }
 
-/// Log, once per run, which HTTP version Discord's API answers over (HTTP/2
-/// when the connection offered it, as a browser's does).
+/// Log, once per run, which HTTP version Discord's API answers over (HTTP/1.1
+/// on Windows and Linux, see [`discord_client`]; HTTP/2 on macOS).
 fn note_http_version(version: reqwest::Version) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -673,8 +675,13 @@ pub(crate) fn discord_client() -> wreq::Client {
     static CLIENT: std::sync::OnceLock<wreq::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            wreq::Client::builder()
-                .emulation(crate::fingerprint::browser_emulation())
+            let builder = wreq::Client::builder().emulation(crate::fingerprint::browser_emulation());
+            // Since 2026-12-23 Cloudflare in front of Discord answers 403
+            // "internal network error" (code 40333) to every request over
+            // HTTP/2 from the Chrome profile, whatever its headers. The same
+            // handshake over HTTP/1.1 is served, as is Safari's over HTTP/2.
+            let builder = if cfg!(target_os = "macos") { builder } else { builder.http1_only() };
+            builder
                 .cookie_store(true)
                 // (As before: a request that is redirected isn't followed.)
                 .redirect(wreq::redirect::Policy::none())
@@ -1240,8 +1247,16 @@ impl Http {
 
     /// Send a message whose files go to Discord's storage first.
     async fn send_with_stored_files(&self, path: &str, mut payload: Value, msg: &OutgoingMessage) -> Result<Message> {
-        payload["attachments"] = Value::Array(self.store_files(msg.channel_id, &msg.uploads).await?);
-        Ok(serde_json::from_value(self.request(Method::POST, path, Some(payload)).await?)?)
+        let mut attachments = self.store_files(msg.channel_id, &msg.uploads).await?;
+        if let Some(voice) = &msg.voice {
+            describe_voice_message(&mut attachments, voice);
+        }
+        payload["attachments"] = Value::Array(attachments);
+        let message = self.request(Method::POST, path, Some(payload)).await?;
+        if msg.voice.is_some() {
+            log_voice_message(&message);
+        }
+        Ok(serde_json::from_value(message)?)
     }
 
     /// Ask for an upload address per file (`/attachments`) and PUT each file
@@ -1255,6 +1270,7 @@ impl Http {
             sizes.push(match &u.data {
                 UploadData::Memory(b) => b.len() as u64,
                 UploadData::Disk(p) => std::fs::metadata(p).map_err(|e| anyhow!("couldn't read {}: {e}", u.filename))?.len(),
+                UploadData::Temporary(f) => std::fs::metadata(f.path()).map_err(|e| anyhow!("couldn't read {}: {e}", u.filename))?.len(),
             });
         }
         let files: Vec<Value> = uploads
@@ -1291,6 +1307,7 @@ impl Http {
             let body = match &u.data {
                 UploadData::Memory(b) => reqwest::Body::from(bytes::Bytes::from_owner(b.clone())),
                 UploadData::Disk(p) => file_body(p.clone()),
+                UploadData::Temporary(f) => file_body(f.path().to_path_buf()),
             };
             let resp = self
                 .plain
@@ -1310,6 +1327,7 @@ impl Http {
                 }
             };
             reqlog::record_media("PUT", url, sent, Some(resp.status().as_u16()), 0, Some(format!("{:.1} MB sent", *size as f64 / 1_048_576.0)));
+            log::info!("upload {}/{}: storage answered {} ({size} bytes)", i + 1, uploads.len(), resp.status().as_u16());
             if !resp.status().is_success() {
                 return Err(anyhow!("uploading {} failed ({})", u.filename, resp.status().as_u16()));
             }
@@ -1790,9 +1808,14 @@ impl Http {
         Ok(())
     }
 
+    /// Say you're typing in `channel`, once: while Discord holds that route it
+    /// is dropped, not kept for later, when it would be out of date (and the
+    /// retries themselves were more "too many requests").
     pub async fn trigger_typing(&self, channel: Id) -> Result<()> {
         let path = format!("/channels/{channel}/typing");
-        self.request(Method::POST, &path, None).await?;
+        if ratelimit::try_acquire(&ratelimit::route_key(&Method::POST, &path)).is_ok() {
+            self.request_raw(Method::POST, &path, None, &[]).await?;
+        }
         Ok(())
     }
 
@@ -1832,6 +1855,30 @@ fn stored_attachment(index: usize, upload: &Upload, stored: &str) -> Value {
         entry["is_spoiler"] = json!(true);
     }
     entry
+}
+
+/// What Discord made of a voice message it accepted, for checking one (ids and the
+/// attachment's description; nothing secret).
+fn log_voice_message(message: &Value) {
+    let file = &message["attachments"][0];
+    log::info!(
+        "voice message: Discord accepted message {} (flags {}, {} attachment(s)): content_type {}, duration_secs {}, waveform {}",
+        message["id"],
+        message["flags"],
+        message["attachments"].as_array().map_or(0, Vec::len),
+        file["content_type"],
+        file["duration_secs"],
+        file["waveform"]
+    );
+}
+
+/// A voice message's one file carries its length and waveform, as Discord's own apps
+/// send them (after `uploaded_filename`).
+fn describe_voice_message(attachments: &mut [Value], voice: &VoiceMessageMeta) {
+    if let Some(file) = attachments.first_mut() {
+        file["duration_secs"] = json!(voice.duration_secs);
+        file["waveform"] = json!(voice.waveform);
+    }
 }
 
 #[cfg(test)]
@@ -1874,7 +1921,7 @@ mod tests {
     fn stored_attachments_include_only_supplied_metadata() {
         let mut file = Upload {
             filename: "cat.png".into(), description: None,
-            data: UploadData::Disk("original.png".into()),
+            data: UploadData::Disk("original.png".into()), anonymise: None,
         };
         assert_eq!(stored_attachment(0, &file, "cloud/key"), json!({
             "id": "0", "filename": "cat.png", "uploaded_filename": "cloud/key"
@@ -1885,6 +1932,33 @@ mod tests {
             "id": "1", "filename": "SPOILER_cat.png", "uploaded_filename": "cloud/key",
             "description": "A sleeping cat", "is_spoiler": true
         }));
+    }
+
+    /// A voice message is Discord's: no text, the voice message flag, and the one
+    /// file's length and waveform beside the stored file's name.
+    #[test]
+    fn voice_messages_are_sent_like_discords() {
+        let msg = OutgoingMessage {
+            channel_id: Id(7),
+            nonce: "1450000000000000000".into(),
+            flags: 1 << 13,
+            voice: Some(VoiceMessageMeta { duration_secs: 3.48, waveform: "AAB/".into() }),
+            ..Default::default()
+        };
+        let file = Upload { filename: "voice-message.ogg".into(), description: None, data: UploadData::Memory(vec![1u8, 2].into()), anonymise: None };
+        let mut attachments = vec![stored_attachment(0, &file, "cloud/voice-message.ogg")];
+        describe_voice_message(&mut attachments, msg.voice.as_ref().unwrap());
+        let mut body = serde_json::to_value(&msg).unwrap();
+        body["attachments"] = Value::Array(attachments);
+        assert_eq!(body, json!({
+            "content": "", "nonce": "1450000000000000000", "tts": false, "flags": 8192,
+            "attachments": [{
+                "id": "0", "filename": "voice-message.ogg", "uploaded_filename": "cloud/voice-message.ogg",
+                "duration_secs": 3.48, "waveform": "AAB/"
+            }]
+        }));
+        // Nothing to describe without a file.
+        describe_voice_message(&mut [], msg.voice.as_ref().unwrap());
     }
 
     /// Requests carry what a browser adds to a page's own API calls, and the
@@ -2123,13 +2197,17 @@ mod tests {
     /// format (`webm` there).
     #[test]
     fn gif_requests_ask_like_discord_web() {
-        assert_eq!(gif_path(GifList::FirstPage, "en-US"), "/gifs/trending?locale=en-US&media_format=mp4");
-        assert_eq!(gif_path(GifList::Trending, "en-GB"), "/gifs/trending-gifs?media_format=mp4&locale=en-GB");
-        assert_eq!(gif_path(GifList::Search("hello"), "en-US"), "/gifs/search?q=hello&media_format=mp4&locale=en-US");
+        let format = match std::env::consts::OS {
+            "windows" | "linux" => "mp4",
+            _ => "gif",
+        };
+        assert_eq!(gif_path(GifList::FirstPage, "en-US"), format!("/gifs/trending?locale=en-US&media_format={format}"));
+        assert_eq!(gif_path(GifList::Trending, "en-GB"), format!("/gifs/trending-gifs?media_format={format}&locale=en-GB"));
+        assert_eq!(gif_path(GifList::Search("hello"), "en-US"), format!("/gifs/search?q=hello&media_format={format}&locale=en-US"));
         // What web put on the wire for `it's ok!*()~é`.
         let path = gif_path(GifList::Search("it's ok!*()~é"), "en-US");
         let url = reqwest::Url::parse(&format!("{API_BASE}{path}")).unwrap();
-        assert_eq!(url.query(), Some("q=it%27s%20ok!*()~%C3%A9&media_format=mp4&locale=en-US"));
+        assert_eq!(url.query().unwrap(), format!("q=it%27s%20ok!*()~%C3%A9&media_format={format}&locale=en-US"));
     }
 
     /// A file from disk goes out whole, with the length given up front
