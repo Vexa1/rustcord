@@ -222,6 +222,401 @@ jobs:
                '    if (oldEngine) return show();\n'
                '    setTimeout(show, 10000);\n'
                '    if (typeof PublicKeyCredential === "undefined") note(')
+          DECODER = r'''//! H.264 decoding on the Mac's video hardware with VideoToolbox (Catalina build).
+          //! One access unit goes in and one NV12 picture comes out, synchronously. Any
+          //! failure makes the caller fall back to OpenH264.
+          #![allow(unsafe_code)] // Calls into Apple's VideoToolbox.
+          use crate::video_rgba::{Chroma, Planes};
+          use std::ffi::c_void;
+          use std::ptr::{null, null_mut};
+
+          type Ref = *const c_void;
+          type Status = i32;
+
+          #[repr(C)]
+          struct Time {
+              value: i64,
+              timescale: i32,
+              flags: u32,
+              epoch: i64,
+          }
+
+          #[repr(C)]
+          struct OutputCallback {
+              call: extern "C" fn(*mut c_void, *mut c_void, Status, u32, Ref, Time, Time),
+              context: *mut c_void,
+          }
+
+          #[link(name = "CoreFoundation", kind = "framework")]
+          unsafe extern "C" {
+              static kCFTypeDictionaryKeyCallBacks: u8;
+              static kCFTypeDictionaryValueCallBacks: u8;
+              static kCFBooleanTrue: Ref;
+              fn CFRetain(value: Ref) -> Ref;
+              fn CFRelease(value: Ref);
+              fn CFNumberCreate(allocator: Ref, kind: isize, value: *const c_void) -> Ref;
+              fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize, key_calls: *const u8, value_calls: *const u8) -> Ref;
+              fn CFBooleanGetValue(value: Ref) -> u8;
+          }
+
+          #[link(name = "CoreMedia", kind = "framework")]
+          unsafe extern "C" {
+              fn CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: Ref, count: usize, sets: *const *const u8, sizes: *const usize, length_size: i32, out: *mut Ref) -> Status;
+              fn CMBlockBufferCreateWithMemoryBlock(allocator: Ref, block: *mut c_void, length: usize, block_allocator: Ref, source: Ref, offset: usize, data_length: usize, flags: u32, out: *mut Ref) -> Status;
+              fn CMBlockBufferReplaceDataBytes(source: *const c_void, destination: Ref, offset: usize, length: usize) -> Status;
+              fn CMSampleBufferCreateReady(allocator: Ref, data: Ref, format: Ref, samples: isize, timing_count: isize, timing: *const c_void, size_count: isize, sizes: *const usize, out: *mut Ref) -> Status;
+          }
+
+          #[link(name = "CoreVideo", kind = "framework")]
+          unsafe extern "C" {
+              static kCVPixelBufferPixelFormatTypeKey: Ref;
+              fn CVPixelBufferLockBaseAddress(buffer: Ref, flags: u64) -> i32;
+              fn CVPixelBufferUnlockBaseAddress(buffer: Ref, flags: u64) -> i32;
+              fn CVPixelBufferGetWidth(buffer: Ref) -> usize;
+              fn CVPixelBufferGetHeight(buffer: Ref) -> usize;
+              fn CVPixelBufferGetPlaneCount(buffer: Ref) -> usize;
+              fn CVPixelBufferGetHeightOfPlane(buffer: Ref, plane: usize) -> usize;
+              fn CVPixelBufferGetBaseAddressOfPlane(buffer: Ref, plane: usize) -> *const u8;
+              fn CVPixelBufferGetBytesPerRowOfPlane(buffer: Ref, plane: usize) -> usize;
+          }
+
+          #[link(name = "VideoToolbox", kind = "framework")]
+          unsafe extern "C" {
+              static kVTVideoDecoderSpecificationEnableHardwareAcceleratedVideoDecoder: Ref;
+              static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: Ref;
+              static kVTDecompressionPropertyKey_RealTime: Ref;
+              fn VTDecompressionSessionCreate(allocator: Ref, format: Ref, specification: Ref, attributes: Ref, callback: *const OutputCallback, out: *mut Ref) -> Status;
+              fn VTDecompressionSessionDecodeFrame(session: Ref, sample: Ref, flags: u32, frame: *mut c_void, info: *mut u32) -> Status;
+              fn VTDecompressionSessionWaitForAsynchronousFrames(session: Ref) -> Status;
+              fn VTDecompressionSessionInvalidate(session: Ref);
+              fn VTSessionSetProperty(session: Ref, key: Ref, value: Ref) -> Status;
+              fn VTSessionCopyProperty(session: Ref, key: Ref, allocator: Ref, out: *mut Ref) -> Status;
+          }
+
+          const FAILED: &str = "VideoToolbox could not decode the picture";
+          const NV12_VIDEO_RANGE: i32 = i32::from_be_bytes(*b"420v");
+          const CF_NUMBER_SINT32: isize = 3;
+          const ASSURE_MEMORY_NOW: u32 = 1;
+          const READ_ONLY: u64 = 1;
+
+          /// A Core Foundation object this module owns.
+          struct Owned(Ref);
+          impl Drop for Owned {
+              fn drop(&mut self) {
+                  if !self.0.is_null() {
+                      // SAFETY: created or retained here, released once.
+                      unsafe { CFRelease(self.0) }
+                  }
+              }
+          }
+
+          #[derive(Default)]
+          struct Decoded {
+              image: Option<Owned>,
+              status: Status,
+          }
+
+          extern "C" fn output(_: *mut c_void, frame: *mut c_void, status: Status, _: u32, image: Ref, _: Time, _: Time) {
+              // SAFETY: `frame` is the `Decoded` on the stack of the decode call that is waiting.
+              let decoded = unsafe { &mut *frame.cast::<Decoded>() };
+              decoded.status = status;
+              if status == 0 && !image.is_null() {
+                  // SAFETY: retained to outlive the callback, released by `Owned`.
+                  decoded.image = Some(Owned(unsafe { CFRetain(image) }));
+              }
+          }
+
+          struct Session {
+              session: Owned,
+              format: Owned,
+              hardware: bool,
+          }
+
+          impl Drop for Session {
+              fn drop(&mut self) {
+                  // SAFETY: a live session; its reference is released afterwards by `Owned`.
+                  unsafe { VTDecompressionSessionInvalidate(self.session.0) }
+              }
+          }
+
+          impl Session {
+              fn new(sps: &[u8], pps: &[u8]) -> Result<Self, &'static str> {
+                  // SAFETY: every pointer is valid for the call it is given to, and every
+                  // object created is owned by an `Owned`.
+                  unsafe {
+                      let sets = [sps.as_ptr(), pps.as_ptr()];
+                      let sizes = [sps.len(), pps.len()];
+                      let mut format = null();
+                      if CMVideoFormatDescriptionCreateFromH264ParameterSets(null(), 2, sets.as_ptr(), sizes.as_ptr(), 4, &mut format) != 0 {
+                          return Err(FAILED);
+                      }
+                      let format = Owned(format);
+                      let dictionary = |key: Ref, value: Ref| {
+                          Owned(CFDictionaryCreate(null(), &key, &value, 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks))
+                      };
+                      let pixel_format = Owned(CFNumberCreate(null(), CF_NUMBER_SINT32, std::ptr::from_ref(&NV12_VIDEO_RANGE).cast()));
+                      let attributes = dictionary(kCVPixelBufferPixelFormatTypeKey, pixel_format.0);
+                      let specification = dictionary(kVTVideoDecoderSpecificationEnableHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+                      let callback = OutputCallback { call: output, context: null_mut() };
+                      let mut session = null();
+                      if VTDecompressionSessionCreate(null(), format.0, specification.0, attributes.0, &callback, &mut session) != 0 {
+                          return Err("VideoToolbox decoder is unavailable");
+                      }
+                      let session = Owned(session);
+                      VTSessionSetProperty(session.0, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+                      let mut using = null();
+                      VTSessionCopyProperty(session.0, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, null(), &mut using);
+                      let using = Owned(using);
+                      let hardware = !using.0.is_null() && CFBooleanGetValue(using.0) != 0;
+                      Ok(Self { session, format, hardware })
+                  }
+              }
+          }
+
+          /// The NAL units of an Annex B access unit, without their start codes.
+          fn nal_units(data: &[u8]) -> Vec<&[u8]> {
+              let mut starts = Vec::new();
+              let mut at = 0;
+              while at + 3 <= data.len() {
+                  if data[at..at + 3] == [0, 0, 1] {
+                      starts.push(at + 3);
+                      at += 3;
+                  } else {
+                      at += 1;
+                  }
+              }
+              let ends = starts.iter().skip(1).map(|next| next - 3).chain([data.len()]);
+              starts
+                  .iter()
+                  .zip(ends)
+                  .map(|(&start, end)| {
+                      let mut unit = &data[start..end];
+                      // (The zero that makes the next start code four bytes long.)
+                      while unit.last() == Some(&0) {
+                          unit = &unit[..unit.len() - 1];
+                      }
+                      unit
+                  })
+                  .filter(|unit| !unit.is_empty())
+                  .collect()
+          }
+
+          #[derive(Default)]
+          pub(crate) struct Decoder {
+              session: Option<Session>,
+              sps: Vec<u8>,
+              pps: Vec<u8>,
+              sample: Vec<u8>,
+          }
+
+          impl Decoder {
+              pub fn new() -> Result<Self, &'static str> {
+                  Ok(Self::default())
+              }
+
+              pub fn hardware_output(&self) -> bool {
+                  self.session.as_ref().is_some_and(|s| s.hardware)
+              }
+
+              pub fn decode(&mut self, data: &[u8], deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+                  self.sample.clear();
+                  for unit in nal_units(data) {
+                      match unit[0] & 0x1f {
+                          7 if unit != self.sps => {
+                              self.sps = unit.to_vec();
+                              self.session = None;
+                          }
+                          8 if unit != self.pps => {
+                              self.pps = unit.to_vec();
+                              self.session = None;
+                          }
+                          1 | 5 => {
+                              let length = u32::try_from(unit.len()).map_err(|_| FAILED)?;
+                              self.sample.extend_from_slice(&length.to_be_bytes());
+                              self.sample.extend_from_slice(unit);
+                          }
+                          _ => {}
+                      }
+                  }
+                  if self.sample.is_empty() {
+                      return Ok(());
+                  }
+                  if self.session.is_none() {
+                      if self.sps.is_empty() || self.pps.is_empty() {
+                          return Err(FAILED);
+                      }
+                      self.session = Some(Session::new(&self.sps, &self.pps)?);
+                  }
+                  let session = self.session.as_ref().ok_or(FAILED)?;
+                  let decoded = decode_sample(session, &self.sample)?;
+                  deliver_picture(&decoded, deliver)
+              }
+          }
+
+          fn decode_sample(session: &Session, data: &[u8]) -> Result<Owned, &'static str> {
+              // SAFETY: the block buffer gets its own copy of `data`; `decoded` outlives the
+              // synchronous decode, which is waited for before returning.
+              unsafe {
+                  let mut block = null();
+                  if CMBlockBufferCreateWithMemoryBlock(null(), null_mut(), data.len(), null(), null(), 0, data.len(), ASSURE_MEMORY_NOW, &mut block) != 0 {
+                      return Err(FAILED);
+                  }
+                  let block = Owned(block);
+                  if CMBlockBufferReplaceDataBytes(data.as_ptr().cast(), block.0, 0, data.len()) != 0 {
+                      return Err(FAILED);
+                  }
+                  let mut sample = null();
+                  let size = data.len();
+                  if CMSampleBufferCreateReady(null(), block.0, session.format.0, 1, 0, null(), 1, &size, &mut sample) != 0 {
+                      return Err(FAILED);
+                  }
+                  let sample = Owned(sample);
+                  let mut decoded = Decoded::default();
+                  let mut info = 0;
+                  let status = VTDecompressionSessionDecodeFrame(session.session.0, sample.0, 0, (&raw mut decoded).cast(), &mut info);
+                  VTDecompressionSessionWaitForAsynchronousFrames(session.session.0);
+                  if status != 0 || decoded.status != 0 {
+                      return Err(FAILED);
+                  }
+                  decoded.image.ok_or(FAILED)
+              }
+          }
+
+          fn deliver_picture(image: &Owned, deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+              // SAFETY: the planes are read only while the buffer is locked, within the
+              // sizes CoreVideo reports for them.
+              unsafe {
+                  if CVPixelBufferLockBaseAddress(image.0, READ_ONLY) != 0 {
+                      return Err(FAILED);
+                  }
+                  let result = if CVPixelBufferGetPlaneCount(image.0) == 2 {
+                      let plane = |index| {
+                          let stride = CVPixelBufferGetBytesPerRowOfPlane(image.0, index);
+                          let base = CVPixelBufferGetBaseAddressOfPlane(image.0, index);
+                          let length = stride * CVPixelBufferGetHeightOfPlane(image.0, index);
+                          (!base.is_null()).then(|| (std::slice::from_raw_parts(base, length), stride))
+                      };
+                      match (plane(0), plane(1)) {
+                          (Some((y, y_stride)), Some((uv, stride))) => deliver(&Planes {
+                              width: CVPixelBufferGetWidth(image.0),
+                              height: CVPixelBufferGetHeight(image.0),
+                              y,
+                              y_stride,
+                              chroma: Chroma::Interleaved { uv, stride },
+                          }),
+                          _ => Err(FAILED),
+                      }
+                  } else {
+                      Err(FAILED)
+                  };
+                  CVPixelBufferUnlockBaseAddress(image.0, READ_ONLY);
+                  result
+              }
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              /// Real H.264 from the OpenH264 encoder, decoded by VideoToolbox.
+              #[test]
+              fn videotoolbox_decodes_a_stream() {
+                  use openh264::{
+                      OpenH264API,
+                      encoder::{Encoder, EncoderConfig},
+                      formats::YUVBuffer,
+                  };
+                  let (width, height) = (1280, 720);
+                  let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+                  let mut decoder = Decoder::new().unwrap();
+                  for picture in 0..30 {
+                      let mut data = Vec::new();
+                      encoder.encode(&YUVBuffer::new(width, height)).unwrap().write_vec(&mut data);
+                      if data.is_empty() {
+                          continue;
+                      }
+                      let mut shown = 0;
+                      decoder
+                          .decode(&data, &mut |planes| {
+                              planes.validate()?;
+                              assert_eq!((planes.width, planes.height), (width, height));
+                              shown += 1;
+                              Ok(())
+                          })
+                          .unwrap_or_else(|e| panic!("picture {picture}: {e}"));
+                      assert_eq!(shown, 1, "picture {picture}");
+                  }
+                  println!("decoded on the video hardware: {}", decoder.hardware_output());
+              }
+          }
+          '''
+          # 6. Fonts for "fancy" letters in channel names (boxes on Catalina).
+          font = urllib.request.urlopen(urllib.request.Request(
+              "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmath/NotoSansMath-Regular.ttf",
+              headers={"User-Agent": "catalina-build"})).read()
+          assert hashlib.sha256(font).hexdigest() == "3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d", "font checksum mismatch"
+          P("apps/rustcord/fonts/noto-math").mkdir(parents=True, exist_ok=True)
+          P("apps/rustcord/fonts/noto-math/NotoSansMath-Regular.ttf").write_bytes(font)
+          style = "apps/rustcord/src/style.rs"
+          edit(style, '''    if let Some(data) = font_file("/System/Library/Fonts/Supplemental/STIXTwoMath.otf") {
+          ''', '''    {
+                  let data = FontData::from_static(include_bytes!("../fonts/noto-math/NotoSansMath-Regular.ttf"));
+          ''')
+          older = '''("thonburi-older", "/System/Library/Fonts/Thonburi.ttc", false),
+          '''
+          edit(style, older, older + '''        ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", false),
+                  ("arial-unicode-older", "/Library/Fonts/Arial Unicode.ttf", false),
+                  ("geneva", "/System/Library/Fonts/Geneva.ttf", false),
+          ''')
+
+          # 7. Watch streams and cameras with the Mac's video hardware (VideoToolbox).
+          P("crates/voice/src/video_decode_macos.rs").write_text(DECODER)
+          edit("crates/voice/src/lib.rs", "mod video_decode_windows;\n",
+               'mod video_decode_windows;\n#[cfg(target_os = "macos")]\nmod video_decode_macos;\n')
+          rx = "crates/voice/src/video_receive.rs"
+          edit(rx, '''        if !cfg!(target_os = "windows") {
+                      Self::OpenH264
+          ''', '''        let mac = cfg!(target_os = "macos") && crate::settings::video_hardware_acceleration();
+                  if !(cfg!(target_os = "windows") || mac) {
+                      Self::OpenH264
+          ''')
+          edit(rx, '''    OpenH264(openh264::decoder::Decoder),
+          ''', '''    #[cfg(target_os = "macos")]
+              VideoToolbox(crate::video_decode_macos::Decoder),
+              OpenH264(openh264::decoder::Decoder),
+          ''')
+          edit(rx, '''            #[cfg(not(target_os = "windows"))]
+                      Tier::Hardware | Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
+          ''', '''            #[cfg(target_os = "macos")]
+                      Tier::Hardware => crate::video_decode_macos::Decoder::new().map(Self::VideoToolbox),
+                      #[cfg(target_os = "macos")]
+                      Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
+                      #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                      Tier::Hardware | Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
+          ''')
+          edit(rx, '''            Self::OpenH264(_) => Engine::OpenH264,
+          ''', '''            #[cfg(target_os = "macos")]
+                      Self::VideoToolbox(decoder) if decoder.hardware_output() => Engine::VideoToolboxHardware,
+                      #[cfg(target_os = "macos")]
+                      Self::VideoToolbox(_) => Engine::VideoToolbox,
+                      Self::OpenH264(_) => Engine::OpenH264,
+          ''')
+          edit(rx, '''            Self::OpenH264(decoder) => {
+                          use openh264::formats::YUVSource;
+          ''', '''            #[cfg(target_os = "macos")]
+                      Self::VideoToolbox(decoder) => decoder.decode(data, deliver),
+                      Self::OpenH264(decoder) => {
+                          use openh264::formats::YUVSource;
+          ''')
+          stats = "crates/voice/src/stats.rs"
+          edit(stats, "    VaApi = 5,\n", "    VaApi = 5,\n    VideoToolboxHardware = 6,\n    VideoToolbox = 7,\n")
+          edit(stats, '''            Self::VaApi => "VA-API (hardware)",
+          ''', '''            Self::VaApi => "VA-API (hardware)",
+                      Self::VideoToolboxHardware => "VideoToolbox (hardware)",
+                      Self::VideoToolbox => "VideoToolbox",
+          ''')
+          edit(stats, "            5 => Self::VaApi,\n",
+               "            5 => Self::VaApi,\n            6 => Self::VideoToolboxHardware,\n            7 => Self::VideoToolbox,\n")
           print("patched")
           PY
           python3 "$RUNNER_TEMP/patch.py"
@@ -231,6 +626,11 @@ jobs:
           extra=""
           if [ -d crates/nowplaying-mac-helper ]; then extra="-p nowplaying-mac-helper"; fi
           cargo build --release -p rustcord $extra --target x86_64-apple-darwin
+
+      # If this step shows a warning, the app still works: it falls back to software.
+      - name: Test hardware video decoding
+        continue-on-error: true
+        run: cargo test -p voice --target x86_64-apple-darwin videotoolbox -- --nocapture
 
       - name: Check the program against Catalina
         run: |
