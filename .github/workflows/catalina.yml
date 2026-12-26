@@ -617,6 +617,312 @@ jobs:
           ''')
           edit(stats, "            5 => Self::VaApi,\n",
                "            5 => Self::VaApi,\n            6 => Self::VideoToolboxHardware,\n            7 => Self::VideoToolbox,\n")
+          SCREEN = r'''// Catalina build: whole-screen capture, delivered like the camera's pictures.
+          #[link(name = "CoreGraphics", kind = "framework")]
+          unsafe extern "C" {
+              fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+              fn CGDisplayPixelsWide(display: u32) -> usize;
+              fn CGDisplayPixelsHigh(display: u32) -> usize;
+          }
+
+          const SCREEN_FAILED: &str =
+              "The screen could not be captured; allow RustCord under Security & Privacy → Screen Recording";
+
+          fn active_displays() -> Vec<u32> {
+              let mut ids = [0u32; 16];
+              let mut count = 0u32;
+              // SAFETY: Room for as many ids as is passed as the maximum.
+              if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) } != 0 {
+                  return Vec::new();
+              }
+              ids[..(count as usize).min(16)].to_vec()
+          }
+
+          pub(super) fn displays() -> Result<Vec<super::NativeSource>, &'static str> {
+              Ok(active_displays()
+                  .into_iter()
+                  .enumerate()
+                  .map(|(index, id)| super::NativeSource {
+                      id: super::SourceId::Display(u64::from(id)),
+                      name: format!("Screen {}", index + 1),
+                  })
+                  .collect())
+          }
+
+          fn display(source: super::SourceId) -> Result<u32, &'static str> {
+              let super::SourceId::Display(id) = source else {
+                  return Err("Only whole screens can be shared on macOS");
+              };
+              active_displays()
+                  .into_iter()
+                  .find(|&display| u64::from(display) == id)
+                  .ok_or("That screen is no longer connected")
+          }
+
+          pub(super) fn display_size(source: super::SourceId) -> Result<(u32, u32), &'static str> {
+              let id = display(source)?;
+              // SAFETY: Plain queries about a listed display.
+              let (width, height) = unsafe { (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id)) };
+              Ok((width as u32, height as u32))
+          }
+
+          impl Camera {
+              /// Capture a whole screen, already scaled to `size`, at most `fps` times a second.
+              pub(crate) fn start_screen(
+                  id: u64,
+                  size: (u32, u32),
+                  fps: u32,
+                  outputs: Outputs,
+              ) -> Result<Self, &'static str> {
+                  let Outputs { frames, recycle, stop, pending, cancel: _ } = outputs;
+                  let id = display(super::SourceId::Display(id))?;
+                  // SAFETY: AVCaptureScreenInput's initializer takes a display id and may return nil.
+                  let input: Option<Retained<objc2_av_foundation::AVCaptureScreenInput>> = unsafe {
+                      msg_send![objc2_av_foundation::AVCaptureScreenInput::alloc(), initWithDisplayID: id]
+                  };
+                  let input = input.ok_or(SCREEN_FAILED)?;
+                  // SAFETY: Plain constructors.
+                  let (session, output) =
+                      unsafe { (AVCaptureSession::new(), AVCaptureVideoDataOutput::new()) };
+                  let queue = DispatchQueue::new("rustcord-screen-capture", None);
+                  let sink = FrameSink::new(Delivery {
+                      frames,
+                      recycle: Mutex::new(recycle),
+                      stop: stop.clone(),
+                      pending,
+                  });
+                  // SAFETY: BGRA pictures of the wanted size; the sink and queue live as long as the
+                  // capture; the input and output are added only where the session accepts them.
+                  unsafe {
+                      input.setMinFrameDuration(objc2_core_media::CMTime::new(1, fps.clamp(1, 60) as i32));
+                      input.setCapturesCursor(true);
+                      let format = &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
+                      let width = &*(objc2_core_video::kCVPixelBufferWidthKey as *const _ as *const NSString);
+                      let height = &*(objc2_core_video::kCVPixelBufferHeightKey as *const _ as *const NSString);
+                      let values = [
+                          NSNumber::new_u32(kCVPixelFormatType_32BGRA),
+                          NSNumber::new_u32(size.0),
+                          NSNumber::new_u32(size.1),
+                      ];
+                      let settings = NSDictionary::<NSString, AnyObject>::from_slices(
+                          &[format, width, height],
+                          &[&*values[0] as &AnyObject, &*values[1], &*values[2]],
+                      );
+                      output.setVideoSettings(Some(&settings));
+                      output.setAlwaysDiscardsLateVideoFrames(true);
+                      output.setSampleBufferDelegate_queue(
+                          Some(ProtocolObject::from_ref(&*sink)),
+                          Some(&queue),
+                      );
+                      session.beginConfiguration();
+                      let added = session.canAddInput(&input) && session.canAddOutput(&output);
+                      if added {
+                          session.addInput(&input);
+                          session.addOutput(&output);
+                      }
+                      session.commitConfiguration();
+                      if !added {
+                          return Err(SCREEN_FAILED);
+                      }
+                  }
+                  let watch = Watch::new(&input, &session, &stop);
+                  // SAFETY: A configured session; blocks until it runs (off the main thread).
+                  let running = unsafe {
+                      session.startRunning();
+                      session.isRunning()
+                  };
+                  let capture = Self { session, output, _sink: sink, _queue: queue, _watch: watch };
+                  if !running {
+                      return Err(SCREEN_FAILED);
+                  }
+                  Ok(capture)
+              }
+          }
+
+          '''
+          # 8. Screen sharing (whole screens, no sound) with AVFoundation's screen input.
+          camera = "crates/voice/src/screen/camera_macos.rs"
+          edit(camera, "fn new(device: &AVCaptureDevice, session: &AVCaptureSession,",
+               "fn new(device: &AnyObject, session: &AVCaptureSession,")
+          P(camera).write_text(P(camera).read_text().replace("#[cfg(test)]\nmod tests {", SCREEN + "#[cfg(test)]\nmod tests {", 1))
+          screen = "crates/voice/src/screen.rs"
+          edit(screen, '''            || (cfg!(target_os = "macos") && matches!(settings.source, SourceId::Camera(_)));
+          ''', '''            || (cfg!(target_os = "macos")
+                          && matches!(settings.source, SourceId::Camera(_) | SourceId::Display(_)));
+          ''')
+          edit(screen, '''            #[cfg(not(target_os = "windows"))]
+                      _ => {
+                          let _ = audio;
+          ''', '''            #[cfg(target_os = "macos")]
+                      SourceId::Display(id) => {
+                          let _ = audio;
+                          Box::new(camera::Camera::start_screen(
+                              id,
+                              (settings.width, settings.height),
+                              settings.fps,
+                              camera::Outputs {
+                                  frames: frames_send,
+                                  recycle: recycled,
+                                  stop: stopped.clone(),
+                                  pending: pending.clone(),
+                                  cancel: shared.stop.clone(),
+                              },
+                          )?)
+                      }
+                      #[cfg(not(target_os = "windows"))]
+                      _ => {
+                          let _ = audio;
+          ''')
+          edit(screen, '''    return Ok(linux::sources());
+              #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+          ''', '''    return Ok(linux::sources());
+              #[cfg(target_os = "macos")]
+              return camera::displays();
+              #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+          ''')
+          edit(screen, '''    return linux::source_size(id);
+              #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+          ''', '''    return linux::source_size(id);
+              #[cfg(target_os = "macos")]
+              return camera::display_size(id);
+              #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+          ''')
+          golive = "apps/rustcord/src/golive.rs"
+          edit(golive, '''const LISTS_WINDOWS: bool = !cfg!(target_os = "linux");''',
+               '''const LISTS_WINDOWS: bool = !cfg!(any(target_os = "linux", target_os = "macos"));''')
+          edit(golive, '''crate::i18n::tr("Your desktop asks which screen or window to share.").into(),''',
+               '''crate::i18n::tr(if cfg!(target_os = "macos") { "Choose a screen. Sound isn't shared." } else { "Your desktop asks which screen or window to share." }).into(),''')
+          edit("crates/voice/Cargo.toml", '"CMSampleBuffer", "CMFormatDescription"]',
+               '"CMSampleBuffer", "CMFormatDescription", "CMTime"]')
+          # 9. Backup fonts for styled alphabets, symbols and more scripts, used only for
+          #    characters the fonts above lack. Bold and medium text inherit them.
+          FONTS = [
+              ("notosans",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
+               "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d"),
+              ("notosanssymbols",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf",
+               "f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7"),
+              ("notosanssymbols2",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf",
+               "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21"),
+              ("notosanscherokee",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscherokee/NotoSansCherokee%5Bwght%5D.ttf",
+               "865d9e644f5011f2020a10325b7242f85c9c8ef0edece00e5ed743e5dfb275fd"),
+              ("notosanscanadianaboriginal",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscanadianaboriginal/NotoSansCanadianAboriginal%5Bwght%5D.ttf",
+               "81b0f7e7ca48b28e343bb6a523a066743acedfbb29f374cbe4501e6d5f08f7af"),
+              ("notosansrunic",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansrunic/NotoSansRunic-Regular.ttf",
+               "615b6c1166a8c51816dc1536784acbf486547e3bed03dbfdd70910e10066793b"),
+              ("notosanslisu",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslisu/NotoSansLisu%5Bwght%5D.ttf",
+               "669592efd358c495000ae79201dbec736d877d04fabf4dfc4dfb887cd9eeac40"),
+              ("notosansvai",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansvai/NotoSansVai-Regular.ttf",
+               "1ee63dafc2d2a71c42d7bb06259ae1728d8fd155bc752254a1cc5a7002e13a8d"),
+              ("notosansgeorgian",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgeorgian/NotoSansGeorgian%5Bwdth%2Cwght%5D.ttf",
+               "dc591156f36842d38996c4a7a17fee9bb58e45da3e2cac7a31b7d33de700adb9"),
+              ("notosansarmenian",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansarmenian/NotoSansArmenian%5Bwdth%2Cwght%5D.ttf",
+               "0870908d8318435a5daf1cd280ae15063f990cd9ad60f3e94c734ce9e1ffef71"),
+              ("notosansethiopic",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansethiopic/NotoSansEthiopic%5Bwdth%2Cwght%5D.ttf",
+               "0dbccc00b22d180ebd6a4bd8a733918a29e709fa6798023adc3e6cd40da65077"),
+              ("notosanstifinagh",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstifinagh/NotoSansTifinagh-Regular.ttf",
+               "b08755bdee9835ebbca1095460e36a9e2f3ae396919fd0fa2377d9b4a3388f7e"),
+              ("notosanstaile",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstaile/NotoSansTaiLe-Regular.ttf",
+               "eeb4c41d8e1a6075f7e580cc159dff424e2f61e64f5edcd57b5e8ca57d58a2ea"),
+              ("notosanscoptic",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscoptic/NotoSansCoptic-Regular.ttf",
+               "51990af1bb0df7be8bfe98fda97769cecfa36eee15381e5504df400276abd735"),
+              ("notosansogham",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansogham/NotoSansOgham-Regular.ttf",
+               "6a70572d381f3a54fdaa3b373b865f4d97377c65434493b294b1dfacc7c4f58c"),
+              ("notosanskannada",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanskannada/NotoSansKannada%5Bwdth%2Cwght%5D.ttf",
+               "cca4f3b3a8cb12fb261f1b43baf5d2f7f59d90fe123d41f0065ed3a183997ec9"),
+              ("notosanstamil",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstamil/NotoSansTamil%5Bwdth%2Cwght%5D.ttf",
+               "aa3a9b321f4b0bb2c40203ffbde9af89713227866e0e13f76e5b9eeea727cf88"),
+              ("notosanstelugu",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstelugu/NotoSansTelugu%5Bwdth%2Cwght%5D.ttf",
+               "e618af7bf999df192ed4f388eba2e563f2b5015034e9cbb317b5bd793bd7334d"),
+              ("notosansmalayalam",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmalayalam/NotoSansMalayalam%5Bwdth%2Cwght%5D.ttf",
+               "312e0e7c3cc15fa09eb42a8f749eeb246b593ed420e3c81aafe8d910c3a6fb56"),
+              ("notosanssinhala",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssinhala/NotoSansSinhala%5Bwdth%2Cwght%5D.ttf",
+               "9bd93e407a278075be403324063bc94a7e306c44de4df81214e932330c22eecf"),
+              ("notosansbengali",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansbengali/NotoSansBengali%5Bwdth%2Cwght%5D.ttf",
+               "dcd42978094e584a849c84a51450eeac40c8826057d566ea6d4b9627a403a05a"),
+              ("notosansgujarati",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgujarati/NotoSansGujarati%5Bwdth%2Cwght%5D.ttf",
+               "9901d8552f1dd5d2c50dbd4caa6f6e174e74e8264f06594ab259ae6e7b1ac428"),
+              ("notosansgurmukhi",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgurmukhi/NotoSansGurmukhi%5Bwdth%2Cwght%5D.ttf",
+               "1e6f728fa620e566f842d81e220265813faa12771214765d289c98e035adc5f2"),
+              ("notosansoriya",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansoriya/NotoSansOriya%5Bwdth%2Cwght%5D.ttf",
+               "910342275d619081b896b4ed25fd9ad6ff320c25591b810de1fcc4beb153ba82"),
+              ("notosanskhmer",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanskhmer/NotoSansKhmer%5Bwdth%2Cwght%5D.ttf",
+               "f37a8431a0c5d5ed2f81a767417546aca576a81fb7eff9c924d46aecf828f2ca"),
+              ("notosanslao",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslao/NotoSansLao%5Bwdth%2Cwght%5D.ttf",
+               "9608b94603a82d09a8038946f9775242f99e3b3459b7f1e4d5b335b578cd7ab3"),
+              ("notosansmyanmar",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmyanmar/NotoSansMyanmar%5Bwdth%2Cwght%5D.ttf",
+               "7abbbfbe2514105d7ce94937aee3feb2ba89b73a256c8b77b5866bd9b83e32ec"),
+              ("notoseriftibetan",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notoseriftibetan/NotoSerifTibetan%5Bwght%5D.ttf",
+               "060ec022b04c306de3f58d051fb0e1cf81a5b610c5910fbfc43bba154c057cda"),
+              ("notosansjavanese",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansjavanese/NotoSansJavanese%5Bwght%5D.ttf",
+               "0bcb88de05a855aec38471d6317e860fa2a40d1c3ca93f2736b7c34ad9288d90"),
+              ("notosansbalinese",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansbalinese/NotoSansBalinese%5Bwght%5D.ttf",
+               "ccca9d3492b86930d8e0272d1e06d9e2e11147489b04d9858aa58e766cc30374"),
+              ("notosansyi",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansyi/NotoSansYi-Regular.ttf",
+               "ee4de376a1e4f3c4bc7e116f4f46538348716b8408b86a0fc18c1c6128d2e56d"),
+              ("notosansmono",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmono/NotoSansMono%5Bwdth%2Cwght%5D.ttf",
+               "2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081"),
+              ("notosansthai",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansthai/NotoSansThai%5Bwdth%2Cwght%5D.ttf",
+               "5a1c559bb539583c8a1fd99d1c5b9491e5e14478c9cd2bd0970d5c3096cc9ef8"),
+              ("notosanslepcha",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslepcha/NotoSansLepcha-Regular.ttf",
+               "9624931ae8f9a8a2a45233e5486fac1a80f333a0b3a25f84d0e2484363914f84"),
+              ("notosansegyptianhieroglyphs",
+               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansegyptianhieroglyphs/NotoSansEgyptianHieroglyphs-Regular.ttf",
+               "b792accc6207ca9caa59fc67f53926b6985a99d255dd432d7c68b68a6dfd62f8"),
+          ]
+          P("apps/rustcord/fonts/fallback").mkdir(parents=True, exist_ok=True)
+          entries = ""
+          for name, url, digest in FONTS:
+              data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "catalina-build"})).read()
+              assert hashlib.sha256(data).hexdigest() == digest, name + " checksum mismatch"
+              P(f"apps/rustcord/fonts/fallback/{name}.ttf").write_bytes(data)
+              entries += f'        ("catalina-{name}", include_bytes!("../fonts/fallback/{name}.ttf").as_slice()),\n'
+          anchor = '''    #[cfg(target_os = "linux")]
+              {
+                  let added = add_last_resort_fonts(&mut fonts, fontconfig_fallbacks());
+          '''
+          edit("apps/rustcord/src/style.rs", anchor, '''    #[cfg(target_os = "macos")]
+              for (name, bytes) in [
+          ''' + entries + '''    ] {
+                  fonts.font_data.insert(name.into(), FontData::from_static(bytes));
+                  for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                      fonts.families.entry(family).or_default().push(name.into());
+                  }
+              }
+          ''' + anchor)
           print("patched")
           PY
           python3 "$RUNNER_TEMP/patch.py"
