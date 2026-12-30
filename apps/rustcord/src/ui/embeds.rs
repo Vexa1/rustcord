@@ -842,6 +842,12 @@ impl RustCord {
                     painter.rect_filled(tip, 4.0, Color32::from_black_alpha(200));
                     painter.galley(tip.center() - g.size() / 2.0, g, Color32::WHITE);
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(pos) = sr.interact_pointer_pos().filter(|_| sr.dragged()) {
+                    actions.push(UiAction::VideoScrub(at(pos.x)));
+                    // (Again while it is held still, or the video would go on.)
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
                 if sr.clicked() || sr.drag_stopped() {
                     if let Some(pos) = sr.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
                         actions.push(UiAction::VideoSeek(url.to_string(), at(pos.x)));

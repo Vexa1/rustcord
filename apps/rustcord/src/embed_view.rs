@@ -12,15 +12,20 @@
 
 use discord::model::Id;
 use eframe::egui;
-use std::borrow::Cow;
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 use std::time::{Duration, Instant};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
 use wry::{WebContext, WebView, WebViewBuilder};
 
-/// The wrapper page's origin (wry serves `rustcord://localhost` there).
+/// The wrapper page's origin. On Windows wry serves `rustcord://localhost` there; elsewhere
+/// the page is handed to the webview as if it came from there. YouTube asks who embeds
+/// it (the `Referer`), and plays for no page of a scheme it doesn't know.
 const ORIGIN: &str = "https://rustcord.localhost";
 /// The iframe's host page, as Twitch wants it named (`parent=`).
 pub const PARENT_HOST: &str = "rustcord.localhost";
@@ -44,8 +49,10 @@ pub struct EmbedView {
     _context: Box<WebContext>,
     /// The page the `rustcord` protocol serves: swapped for every player, so
     /// one webview is reused instead of building a new one per play.
+    #[cfg(windows)]
     html: Arc<Mutex<String>>,
     /// Page loads so far (each gets its own address, so none is cached).
+    #[cfg(windows)]
     loads: u32,
     /// What is playing and in which channel; `None` while the webview only
     /// waits (hidden, on a blank page) for the next play.
@@ -84,7 +91,7 @@ const SPOTIFY_AUTOPLAY: &str = "const f=document.getElementById('f'),sp='https:/
 
 fn page(src: &str, bg: egui::Color32) -> String {
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:rgb({},{},{});overflow:hidden}}iframe{{position:absolute;border:0;left:0;top:0;width:100vw;height:100vh}}</style></head><body><iframe id="f" src="{}" allow="autoplay; fullscreen; encrypted-media; clipboard-write; picture-in-picture" allowfullscreen sandbox="allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-presentation"></iframe><script>document.addEventListener('fullscreenchange',()=>window.ipc.postMessage(document.fullscreenElement?'fs1':'fs0'));{SPOTIFY_AUTOPLAY}</script></body></html>"#,
+        r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:rgb({},{},{});overflow:hidden}}iframe{{position:absolute;border:0;left:0;top:0;width:100vw;height:100vh}}</style></head><body><iframe id="f" src="{}" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; fullscreen; encrypted-media; clipboard-write; picture-in-picture" allowfullscreen sandbox="allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-presentation"></iframe><script>document.addEventListener('fullscreenchange',()=>window.ipc.postMessage(document.fullscreenElement?'fs1':'fs0'));{SPOTIFY_AUTOPLAY}</script></body></html>"#,
         bg.r(),
         bg.g(),
         bg.b(),
@@ -125,6 +132,36 @@ fn is_wrapper(url: &str) -> bool {
     })
 }
 
+/// May the webview go to `url`? Only the wrapper page may be the top-level document.
+///
+/// Windows asks about that one alone. The others ask about every frame, without saying
+/// which: refusing the player's own address kept each player empty there. Those may go
+/// anywhere on the web: the player's sandbox (see [`page`]) doesn't let it take the top
+/// document along.
+fn may_load(url: &str) -> bool {
+    is_wrapper(url) || url.starts_with("about:") || (cfg!(not(windows)) && url.starts_with("https://"))
+}
+
+/// Shows `html` as the page at [`ORIGIN`].
+#[cfg(target_os = "macos")]
+fn show_page(view: &WebView, html: &str) {
+    use objc2_foundation::{NSString, NSURL};
+    use wry::WebViewExtMacOS;
+    let Some(origin) = NSURL::URLWithString(&NSString::from_str(&format!("{ORIGIN}/"))) else { return };
+    // SAFETY: WKWebView's own method, with a string and an address, on the main thread.
+    unsafe {
+        let _: *mut objc2::runtime::AnyObject = objc2::msg_send![&*view.webview(), loadHTMLString: &*NSString::from_str(html), baseURL: &*origin];
+    }
+}
+
+/// Shows `html` as the page at [`ORIGIN`].
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show_page(view: &WebView, html: &str) {
+    use webkit2gtk::WebViewExt;
+    use wry::WebViewExtUnix;
+    view.webview().load_html(html, Some(&format!("{ORIGIN}/")));
+}
+
 impl EmbedView {
     /// A hidden webview showing `html`, at `b` (physical pixels).
     fn create(parent: &impl HasWindowHandle, channel: Id, html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
@@ -132,22 +169,11 @@ impl EmbedView {
         crate::linux::web_pages_available()?;
         let (send, events) = sync_channel(8);
         let send_popup = send.clone();
-        let html = Arc::new(Mutex::new(html));
-        let served = html.clone();
         // Its own profile folder: players keep their cookies (a Spotify or
         // YouTube sign-in) apart from everything else.
         let dir = crate::paths::cache_dir().map(|d| d.join("embed-player"));
         let mut context = Box::new(WebContext::new(dir));
         let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_custom_protocol("rustcord".into(), move |_, _| {
-                let body = served.lock().unwrap_or_else(|e| e.into_inner()).clone().into_bytes();
-                wry::http::Response::builder()
-                    .header("Content-Type", "text/html; charset=utf-8")
-                    .header("Cache-Control", "no-store")
-                    .body(Cow::Owned(body))
-                    .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&b""[..])))
-            })
-            .with_url("rustcord://localhost/")
             .with_autoplay(true)
             .with_devtools(false)
             // Shown by `place`. It may be made on a mere hover, which mustn't
@@ -155,8 +181,7 @@ impl EmbedView {
             .with_visible(false)
             .with_focused(false)
             .with_background_color((bg.r(), bg.g(), bg.b(), 255))
-            // Only the wrapper page may be the top-level document.
-            .with_navigation_handler(|url| is_wrapper(&url) || url == "about:blank")
+            .with_navigation_handler(|url| may_load(&url))
             .with_new_window_req_handler(move |url, _| {
                 if is_web(&url) {
                     let _ = send_popup.try_send(Event::Open(url));
@@ -176,12 +201,38 @@ impl EmbedView {
             })
             .with_bounds(wry::Rect { position: PhysicalPosition::new(b[0], b[1]).into(), size: PhysicalSize::new(b[2].max(1) as u32, b[3].max(1) as u32).into() });
         #[cfg(windows)]
+        let html = Arc::new(Mutex::new(html));
+        #[cfg(windows)]
         let builder = {
             use wry::WebViewBuilderExtWindows;
-            builder.with_https_scheme(true)
+            let served = html.clone();
+            builder.with_https_scheme(true).with_url("rustcord://localhost/").with_custom_protocol("rustcord".into(), move |_, _| {
+                let body = served.lock().unwrap_or_else(|e| e.into_inner()).clone().into_bytes();
+                wry::http::Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .header("Cache-Control", "no-store")
+                    .body(Cow::Owned(body))
+                    .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&b""[..])))
+            })
         };
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
-        Ok(Self { view, _context: context, html, loads: 0, playing: None, channel, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
+        #[cfg(not(windows))]
+        show_page(&view, &html);
+        Ok(Self {
+            view,
+            _context: context,
+            #[cfg(windows)]
+            html,
+            #[cfg(windows)]
+            loads: 0,
+            playing: None,
+            channel,
+            idle_since: Instant::now(),
+            events,
+            fullscreen: false,
+            visible: false,
+            placed: None,
+        })
     }
 
     /// A hidden webview on the blank page, made ahead of a likely click in
@@ -235,10 +286,15 @@ impl EmbedView {
     }
 
     fn load(&mut self, html: String) {
-        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html;
-        self.loads += 1;
         self.fullscreen = false;
-        let _ = self.view.load_url(&format!("{ORIGIN}/?n={}", self.loads));
+        #[cfg(windows)]
+        {
+            *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html;
+            self.loads += 1;
+            let _ = self.view.load_url(&format!("{ORIGIN}/?n={}", self.loads));
+        }
+        #[cfg(not(windows))]
+        show_page(&self.view, &html);
     }
 
     /// What the player reported since last frame.
@@ -293,12 +349,27 @@ impl EmbedView {
             });
         }
         if self.placed.map(|p| p.3) != Some(zoom) {
-            let _ = self.view.zoom(f64::from(zoom));
+            self.set_zoom(f64::from(zoom));
         }
         self.placed = Some(now);
         if !self.visible {
             self.visible = true;
             let _ = self.view.set_visible(true);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_zoom(&self, zoom: f64) {
+        let _ = self.view.zoom(zoom);
+    }
+
+    /// (macOS 10.15 may not know how to, and would end RustCord for being asked.)
+    #[cfg(target_os = "macos")]
+    fn set_zoom(&self, zoom: f64) {
+        use objc2::runtime::NSObjectProtocol;
+        use wry::WebViewExtMacOS;
+        if self.view.webview().respondsToSelector(objc2::sel!(setPageZoom:)) {
+            let _ = self.view.zoom(zoom);
         }
     }
 
@@ -335,10 +406,12 @@ impl EmbedView {
     }
 
     /// The webview's corners, `radius` pixels round (`scale` pixels to a
-    /// point). (Cutting it off at the chat's edges isn't done here yet.)
+    /// point), and nothing of it outside `region`.
     #[cfg(target_os = "macos")]
-    fn set_region(&self, _size: [i32; 2], _region: Option<[i32; 4]>, radius: i32, scale: f32) {
+    fn set_region(&self, size: [i32; 2], region: Option<[i32; 4]>, radius: i32, scale: f32) {
+        use objc2::rc::Retained;
         use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
         use wry::WebViewExtMacOS;
         let view = self.view.webview();
         // SAFETY: plain NSView / CALayer property setters on the webview's
@@ -349,6 +422,22 @@ impl EmbedView {
             if !layer.is_null() {
                 let _: () = objc2::msg_send![layer, setCornerRadius: f64::from(radius as f32 / scale.max(1.0))];
                 let _: () = objc2::msg_send![layer, setMasksToBounds: radius > 0];
+                let points = |pixels: i32| f64::from(pixels as f32 / scale.max(1.0));
+                let mask: Option<Retained<AnyObject>> = region.and_then(|[left, top, right, bottom]| {
+                    let black = objc2_app_kit::NSColor::blackColor();
+                    let black: *const std::ffi::c_void = objc2::msg_send![&*black, CGColor];
+                    let mask: Option<Retained<AnyObject>> = objc2::msg_send![objc2::class!(CALayer), layer];
+                    // (A layer counts from the bottom unless its view says otherwise.)
+                    let down: bool = objc2::msg_send![layer, contentsAreFlipped];
+                    let y = if down { top } else { size[1] - bottom };
+                    let frame = NSRect::new(NSPoint::new(points(left), points(y)), NSSize::new(points(right - left), points(bottom - top)));
+                    if let Some(mask) = &mask {
+                        let _: () = objc2::msg_send![&**mask, setFrame: frame];
+                        let _: () = objc2::msg_send![&**mask, setBackgroundColor: black];
+                    }
+                    mask
+                });
+                let _: () = objc2::msg_send![layer, setMask: mask.as_deref()];
             }
         }
     }
@@ -483,6 +572,15 @@ mod tests {
         assert!(is_wrapper(&format!("{ORIGIN}/")));
         for other in ["https://rustcord.localhost.example.com/", "https://rustcord.localhost@example.com/", "https://example.com/rustcord.localhost", "http://rustcord.localhost/", "rustcord://example.com/"] {
             assert!(!is_wrapper(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_player_may_load_where_frames_are_asked_about() {
+        assert!(may_load("about:blank") && may_load(&format!("{ORIGIN}/")));
+        assert_eq!(may_load("https://www.youtube.com/embed/dQw4w9WgXcQ"), cfg!(not(windows)));
+        for never in ["http://example.com/", "file:///etc/passwd", "rustcord://example.com/"] {
+            assert!(!may_load(never), "{never}");
         }
     }
 

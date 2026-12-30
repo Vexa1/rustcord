@@ -995,7 +995,7 @@ const SEARCH_MAX_RESULTS: u64 = 10_000;
 /// Discord's pager (its Paginator with 5 pages in view): Previous, the
 /// first page, a gap, the pages round this one, a gap, the last page, Next.
 /// A gap can be clicked to type a page. Returns the page picked.
-fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
+pub(super) fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
     let mut picked = None;
     let gap_id = egui::Id::new("search_pager_gap");
     let items = pager_items(page, pages);

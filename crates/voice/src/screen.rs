@@ -81,8 +81,11 @@ pub(crate) const PREVIEW_WIDTH: usize = 1280;
 /// costs many predicted frames' worth of bits, so they are kept rare (Serein used 2 s).
 pub(crate) const KEYFRAME_SECONDS: u32 = 5;
 /// The preview refreshes at most this often, and only while the application reads it.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
+/// It is read once a second while its pictures go to the window by themselves: the preview
+/// ends once nobody has read it for this long.
+const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Longest system-audio chunk accepted from the OS: 100 ms of 48 kHz stereo.
 pub(crate) const MAX_AUDIO_SAMPLES: usize = 4800 * 2;
 pub(crate) const MAX_SHARE_WIDTH: u32 = 3840;
@@ -498,7 +501,8 @@ impl Worker {
         let stats = preview.stats.clone();
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
-        let (send, frames) = tokio::sync::mpsc::channel(3);
+        // (A key frame at a low bitrate takes as long to leave as five others last.)
+        let (send, frames) = tokio::sync::mpsc::channel(6);
         // A screen share can turn its system audio on later (`change`), so its queue is there
         // from the start; a camera has none.
         let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
@@ -832,23 +836,78 @@ fn encode_due(
     true
 }
 
+/// Whether a picture the screen just delivered is sent: `fps` a second on average, from a
+/// screen with a beat of its own (every fourth picture or so of 75 a second is left out),
+/// while one that comes a little early or late keeps its place.
+#[cfg(any(test, target_os = "macos"))]
+fn on_beat(fps: u32, now: std::time::Instant, next: &mut std::time::Instant) -> bool {
+    let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    if now + interval / 4 < *next {
+        return false;
+    }
+    *next = (*next + interval).max(now + interval / 4);
+    true
+}
+
+/// The size to encode at so that `bit_rate` is enough for every picture at `settings`'
+/// rate. Discord holds a stream to what it lets the account send, often far below what
+/// the picked quality needs; the encoder would then leave out pictures, and 60 a second
+/// arrive as 20. Fewer pixels keep all of them. `current` is the height now in use: going
+/// up again takes a good deal more than staying does, so the size doesn't go back and forth.
+#[cfg(any(test, target_os = "macos"))]
+fn affordable_size(settings: Settings, bit_rate: u32, current: u32) -> (u32, u32) {
+    /// A third of the usual rate still looks decent.
+    const LEAST: u64 = 3;
+    let whole = (settings.width, settings.height);
+    // (A low frame rate is picked for sharp text: that comes first there.)
+    if settings.fps <= 30 {
+        return whole;
+    }
+    let mut smallest = whole;
+    for height in [settings.height, 1440, 1080, 900, 720, 540, 480, 360] {
+        if height > settings.height {
+            continue;
+        }
+        let width = (u64::from(settings.width) * u64::from(height) / u64::from(settings.height)) as u32 & !1;
+        let size = Settings { width, height, ..settings };
+        if !size.valid() {
+            continue;
+        }
+        smallest = (width, height);
+        let mut needed = u64::from(size.bit_rate()) / LEAST;
+        if height > current {
+            needed = needed * 3 / 2;
+        }
+        if u64::from(bit_rate) >= needed {
+            break;
+        }
+    }
+    smallest
+}
+
 /// Keep the last picture (including its pointer) pending if it arrives inside the
 /// preview interval. A receive timeout can then publish it once if the desktop goes still.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[derive(Default)]
 struct PreviewPacer {
     last: Option<std::time::Instant>,
     pending: bool,
+    /// When the application last read it.
+    read: Option<std::time::Instant>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 impl PreviewPacer {
-    fn due(&mut self, fresh: bool, now: std::time::Instant, wanted: &AtomicBool) -> bool {
+    /// Whether a picture goes to the preview, `interval` after the last at the soonest.
+    fn due(&mut self, fresh: bool, now: std::time::Instant, interval: std::time::Duration, wanted: &AtomicBool) -> bool {
         self.pending |= fresh;
-        if !self.pending
-            || self.last.is_some_and(|at| now.duration_since(at) < PREVIEW_INTERVAL)
-            || !wanted.swap(false, Ordering::AcqRel)
-        {
+        if !self.pending || self.last.is_some_and(|at| now.duration_since(at) < interval) {
+            return false;
+        }
+        // (A request stands until there is a picture for it, however long that takes.)
+        if wanted.swap(false, Ordering::AcqRel) {
+            self.read = Some(now);
+        } else if self.read.is_none_or(|at| now.duration_since(at) >= PREVIEW_IDLE) {
             return false;
         }
         self.pending = false;
@@ -985,7 +1044,7 @@ fn encode_loop(
             keyframe.load(Ordering::Acquire),
             &capture.recycle,
         )?;
-        if preview_pacer.due(fresh, now, preview_wanted) {
+        if preview_pacer.due(fresh, now, PREVIEW_INTERVAL, preview_wanted) {
             let frame = latest_frame.as_ref().expect("pending preview frame");
             let (width, height) =
                 preview_size(frame.width as usize, frame.height as usize, PREVIEW_WIDTH);
@@ -1412,18 +1471,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn a_final_pointer_update_reaches_the_preview_once_on_idle() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let wanted = AtomicBool::new(true);
         let mut preview = PreviewPacer::default();
-        assert!(preview.due(true, start, &wanted));
+        let every = Duration::from_millis(66);
+        assert!(preview.due(true, start, every, &wanted));
         wanted.store(true, Ordering::Release);
-        assert!(!preview.due(true, start + Duration::from_millis(17), &wanted));
-        assert!(preview.due(false, start + Duration::from_millis(117), &wanted));
+        assert!(!preview.due(true, start + Duration::from_millis(17), every, &wanted));
+        assert!(preview.due(false, start + Duration::from_millis(117), every, &wanted));
         wanted.store(true, Ordering::Release);
-        assert!(!preview.due(false, start + Duration::from_millis(217), &wanted));
+        assert!(!preview.due(false, start + Duration::from_millis(217), every, &wanted));
         assert!(wanted.load(Ordering::Acquire));
     }
 
@@ -1502,6 +1561,55 @@ mod tests {
         assert_eq!((super_wide.width, super_wide.height), (3840, 1080));
         assert!(Settings::new(source, (1, 1), quality(720, 30), false).is_err());
         assert!(Settings::new(SourceId::Window(0), (1280, 720), quality(720, 30), false).is_err());
+    }
+
+    #[test]
+    fn a_screen_with_any_beat_gives_sixty_pictures_a_second() {
+        let start = std::time::Instant::now();
+        // What the capture delivers of a screen's beats: none sooner than 0.55/60 s.
+        for (hertz, every) in [(59.94, 1.0), (60.0, 1.0), (75.0, 1.0), (100.0, 1.0), (120.0, 2.0), (144.0, 2.0), (240.0, 3.0)] {
+            let mut next = start;
+            let sent = (0..(hertz / every * 10.0) as u32)
+                // (Each comes up to 2 ms early or late.)
+                .map(|beat| f64::from(beat) * every / hertz + 0.002 + f64::from(beat * 7 % 5) * 0.001 - 0.002)
+                .filter(|at| on_beat(60, start + std::time::Duration::from_secs_f64(*at), &mut next))
+                .count();
+            assert!((590..=602).contains(&sent), "{hertz} Hz: {sent} pictures in 10 s");
+        }
+    }
+
+    #[test]
+    fn a_stream_held_to_a_low_bitrate_gets_smaller_not_slower() {
+        let settings = Settings::new(SourceId::Display(1), (2560, 1440), quality(1440, 60), false).unwrap();
+        let size = |rate, current| affordable_size(settings, rate, current);
+        assert_eq!(size(settings.bit_rate(), 1440), (2560, 1440));
+        // What an account without Nitro is let to send.
+        assert_eq!(size(2_100_000, 1440), (1280, 720));
+        assert_eq!(size(300_000, 1440), (640, 360));
+        // A little more isn't enough to go up again, a good deal is.
+        assert_eq!(size(3_600_000, 1440), (1920, 1080));
+        assert_eq!(size(3_600_000, 720).1, 720);
+        assert_eq!(size(4_100_000, 720).1, 900);
+        assert_eq!(size(5_500_000, 720), (1920, 1080));
+        // Text at a low frame rate stays sharp; a small stream stays as it is.
+        let text = Settings { fps: 15, ..settings };
+        assert_eq!(affordable_size(text, 300_000, 1440), (2560, 1440));
+        let small = Settings { width: 320, height: 240, ..settings };
+        assert_eq!(affordable_size(small, 250_000, 240), (320, 240));
+    }
+
+    #[test]
+    fn the_preview_goes_on_while_it_is_read_once_a_second() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let (mut pacer, wanted) = (PreviewPacer::default(), AtomicBool::new(false));
+        let mut shown = |ms: u64| pacer.due(true, at(ms), std::time::Duration::from_millis(16), &wanted);
+        assert!(!shown(0), "nobody looks at it");
+        wanted.store(true, Ordering::Release);
+        assert!((1..=60).all(|n| shown(n * 17)));
+        wanted.store(true, Ordering::Release);
+        assert!((61..=170).all(|n| shown(n * 17)));
+        assert!(!shown(6000), "it was left alone");
     }
 
     #[test]

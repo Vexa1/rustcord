@@ -221,7 +221,7 @@ fn parse_date(v: &str) -> Option<chrono::NaiveDate> {
 
 /// The first message ID of `day`, from your local midnight, as Discord web
 /// works it out for `before:` / `during:` / `after:`.
-fn day_start(day: chrono::NaiveDate) -> Option<Id> {
+pub(super) fn day_start(day: chrono::NaiveDate) -> Option<Id> {
     let t = day.and_hms_opt(0, 0, 0)?.and_local_timezone(chrono::Local).earliest()?;
     let ms = u64::try_from(t.timestamp_millis()).ok()?.checked_sub(DISCORD_EPOCH)?;
     Some(Id(ms << 22))

@@ -6230,6 +6230,7 @@ dependencies = [
  "voice",
  "wayland-client",
  "wayland-protocols",
+ "webkit2gtk",
  "webview2-com",
  "whatlang",
  "windows 0.58.0",

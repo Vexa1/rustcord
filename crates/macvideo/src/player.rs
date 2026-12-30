@@ -2,12 +2,19 @@
 //! video hardware, plays the sound and keeps both in step. The pictures are
 //! handed over in the graphics card's memory.
 use crate::{cf::Ref, PixelBuffer};
+use block2::RcBlock;
 use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_foundation::NSString;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Pictures are fetched this much (seconds) before their time: they still have to be
+/// painted, and the display shows them at its next turn.
+const LEAD: f64 = 0.008;
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
@@ -66,6 +73,8 @@ pub struct Player {
     player: Retained<AnyObject>,
     item: Retained<AnyObject>,
     output: Retained<AnyObject>,
+    /// Jumps under way.
+    seeks: Arc<AtomicUsize>,
 }
 
 impl Drop for Player {
@@ -98,8 +107,10 @@ impl Player {
                 // (Its pictures are asked for; the player needn't draw them anywhere.)
                 let _: () = msg_send![&*output, setSuppressesPlayerRendering: Bool::YES];
                 let _: () = msg_send![&*item, addOutput: &*output];
+                // (Once, here: changing it later sets the sound up anew.)
+                let _: () = msg_send![&*item, setAudioTimePitchAlgorithm: AVAudioTimePitchAlgorithmTimeDomain.cast::<AnyObject>()];
                 let player: Option<Retained<AnyObject>> = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
-                Some(Self { player: player?, item, output })
+                Some(Self { player: player?, item, output, seeks: Arc::default() })
             }
         })
     }
@@ -136,11 +147,8 @@ impl Player {
 
     /// Plays at `speed` times its own (1: as recorded), voices at their own pitch.
     pub fn play(&self, speed: f32) {
-        // SAFETY: a constant string of the framework's; `setRate:` takes a float.
-        unsafe {
-            let _: () = msg_send![&*self.item, setAudioTimePitchAlgorithm: AVAudioTimePitchAlgorithmTimeDomain.cast::<AnyObject>()];
-            msg_send![&*self.player, setRate: speed.clamp(0.1, 4.0)]
-        }
+        // SAFETY: takes a float.
+        unsafe { msg_send![&*self.player, setRate: speed.clamp(0.1, 4.0)] }
     }
 
     pub fn pause(&self) {
@@ -162,11 +170,32 @@ impl Player {
         status == 1
     }
 
-    /// Jump to exactly `at` (seconds).
+    /// Jump to exactly `at` (seconds). (Only once [`State::Ready`].)
     pub fn seek(&self, at: f64) {
-        let exact = moment(0.0);
-        // SAFETY: three valid times.
-        unsafe { msg_send![&*self.player, seekToTime: moment(at), toleranceBefore: exact, toleranceAfter: exact] }
+        self.jump(at, 0.0);
+    }
+
+    /// Jump to about `at`, to the nearest picture that needs few others decoded: much
+    /// faster than [`Self::seek`], for a slider being dragged.
+    pub fn seek_near(&self, at: f64) {
+        self.jump(at, 1.0);
+    }
+
+    fn jump(&self, at: f64, slack: f64) {
+        self.seeks.fetch_add(1, Ordering::AcqRel);
+        let seeks = self.seeks.clone();
+        // (Called for each jump, also one that a later one replaced.)
+        let done = RcBlock::new(move |_finished: Bool| {
+            seeks.fetch_sub(1, Ordering::AcqRel);
+        });
+        let slack = moment(slack);
+        // SAFETY: three valid times and a block of the type declared, which is copied.
+        unsafe { msg_send![&*self.player, seekToTime: moment(at), toleranceBefore: slack, toleranceAfter: slack, completionHandler: &*done] }
+    }
+
+    /// Whether a jump is still under way.
+    pub fn seeking(&self) -> bool {
+        self.seeks.load(Ordering::Acquire) > 0
     }
 
     /// `volume`: 0 to 1.
@@ -175,13 +204,19 @@ impl Player {
         unsafe { msg_send![&*self.player, setVolume: volume.clamp(0.0, 1.0)] }
     }
 
+    /// The time (seconds) of the picture [`Self::picture`] looks for now.
+    pub fn now(&self) -> Option<f64> {
+        // SAFETY: the clock read is a plain function; the output converts it.
+        seconds(unsafe { msg_send![&*self.output, itemTimeForHostTime: CACurrentMediaTime() + LEAD] })
+    }
+
     /// The picture for now, if it is another than the last one, and its time (seconds).
     pub fn picture(&self) -> Option<(PixelBuffer, f64)> {
         autoreleasepool(|_| {
             // SAFETY: the output's own time goes back to it; the buffer comes with a
             // reference that is ours.
             unsafe {
-                let now: CMTime = msg_send![&*self.output, itemTimeForHostTime: CACurrentMediaTime()];
+                let now: CMTime = msg_send![&*self.output, itemTimeForHostTime: CACurrentMediaTime() + LEAD];
                 let new: Bool = msg_send![&*self.output, hasNewPixelBufferForItemTime: now];
                 if !new.as_bool() {
                     return None;

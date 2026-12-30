@@ -224,7 +224,7 @@ fn tag_emoji(tag: &ForumTag) -> Option<String> {
 /// A picture from the post's first message, cut to `px` square, and
 /// whether the sensitive content filters cover it (`mask`, `valid`: see
 /// `crate::sensitive`).
-fn thumbnail(m: &Message, px: u32, mask: u8, valid: i64) -> Option<(String, Scan)> {
+pub(super) fn thumbnail(m: &Message, px: u32, mask: u8, valid: i64) -> Option<(String, Scan)> {
     let picture = m.attachments.iter().find(|a| a.is_image()).filter(|a| !a.proxy_url.is_empty());
     let (url, scan) = match picture {
         Some(a) => (a.proxy_url.clone(), crate::sensitive::attachment(a, mask, valid)),

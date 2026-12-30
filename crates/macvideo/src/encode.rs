@@ -403,4 +403,56 @@ mod tests {
         }
         assert!(shown >= 30, "only {shown} of 60 pictures came through");
     }
+
+    /// A stream held to a low bitrate is encoded smaller than it is captured: every
+    /// picture has to come out, at the encoder's size.
+    #[test]
+    fn a_big_picture_goes_into_a_smaller_stream() {
+        let config = Config { width: 1280, height: 720, fps: 60, bit_rate: 2_100_000, keyframe_seconds: 5 };
+        let (send, receive) = mpsc::channel();
+        let mut encoder = Encoder::new(config, move |encoded| send.send((std::time::Instant::now(), encoded)).unwrap()).unwrap();
+        // Something with detail that scrolls, as a game does.
+        let scenery: Vec<PixelBuffer> = (0..60)
+            .map(|step| {
+                PixelBuffer::nv12(2560, 1440, |y, stride, uv, _| {
+                    uv.fill(128);
+                    for (row, line) in y.chunks_mut(stride).enumerate() {
+                        for (x, pixel) in line.iter_mut().enumerate() {
+                            *pixel = 60 + (((x + step * 12) / 24 * 37 + row / 24 * 91) % 120) as u8;
+                        }
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut given = Vec::new();
+        let (mut most, mut late) = (0, 0);
+        for step in 0..180u32 {
+            let due = started + Duration::from_secs(1) * step / 60;
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+            most = most.max(encoder.busy());
+            late += usize::from(encoder.busy() >= 4);
+            given.push(std::time::Instant::now());
+            encoder.encode(&scenery[step as usize % 60], Duration::from_secs(1) * step / 60, step == 0).unwrap();
+        }
+        encoder.flush();
+        let hardware = encoder.hardware();
+        drop(encoder);
+        let mut decoder = crate::decode::Decoder::new();
+        let (mut left_out, mut bytes, mut slowest) = (0, 0, Duration::ZERO);
+        for ((at, encoded), given) in receive.iter().zip(&given) {
+            let encoded = encoded.unwrap();
+            slowest = slowest.max(at - *given);
+            bytes += encoded.data.len();
+            if encoded.data.is_empty() {
+                left_out += 1;
+                continue;
+            }
+            let picture = decoder.decode(&encoded.data).unwrap().unwrap();
+            assert_eq!((picture.width(), picture.height()), (1280, 720));
+        }
+        println!("hardware: {hardware}; of 180 pictures {left_out} left out; {} kbit/s; at most {most} at once, {late} would have waited; the slowest took {slowest:?}", bytes * 8 / 3000);
+        assert!(!hardware || left_out < 18, "{left_out} of 180 pictures left out");
+    }
 }

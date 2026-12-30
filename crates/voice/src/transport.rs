@@ -26,7 +26,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        mpsc::{Receiver, SyncSender},
+        mpsc::Receiver,
     },
     time::Duration,
 };
@@ -713,26 +713,15 @@ fn speaking_changes(previous: &[u64], current: &[u64]) -> Vec<(u64, bool)> {
         .collect()
 }
 
-/// Outgoing Opus: 48 kHz, 20 ms, stereo (dual-mono from the microphone), full band.
-fn opus_encoder() -> Result<Encoder, &'static str> {
-    let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)
+/// Outgoing Opus: 48 kHz, 20 ms, mono (as the microphone is), full band.
+pub(crate) fn opus_encoder() -> Result<Encoder, &'static str> {
+    let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Audio)
         .map_err(|_| "Opus encoder initialization failed")?;
-    encoder
-        .set_bitrate(Bitrate::Bits(OPUS_BITRATE))
-        .map_err(|_| "Opus bitrate configuration failed")?;
+    set_opus_bitrate(&mut encoder, OPUS_BITRATE)?;
     // Capture is 32-bit float; the source carries at least 24 significant bits.
     encoder
         .set_lsb_depth(24)
         .map_err(|_| "Opus LSB depth configuration failed")?;
-    encoder
-        .set_complexity(10)
-        .map_err(|_| "Opus complexity configuration failed")?;
-    encoder
-        .set_signal(opus2::Signal::Voice)
-        .map_err(|_| "Opus signal configuration failed")?;
-    encoder
-        .set_force_channels(Some(Channels::Stereo))
-        .map_err(|_| "Opus stereo configuration failed")?;
     encoder
         .set_max_bandwidth(opus2::Bandwidth::Fullband)
         .map_err(|_| "Opus bandwidth configuration failed")?;
@@ -741,6 +730,20 @@ fn opus_encoder() -> Result<Encoder, &'static str> {
         .set_dtx(false)
         .map_err(|_| "Opus DTX configuration failed")?;
     Ok(encoder)
+}
+
+/// The channel's bitrate, and how the encoder spends the processor's time at it.
+///
+/// Opus codes speech in two ways. From some 40 kbit/s on the one it calls music's, which
+/// follows the sound itself, is the better for voices too, and at complexity 5 it takes
+/// half the time of the two equal channels at complexity 10 that RustCord sent before: 2.7
+/// instead of 5.2 ms a second, 1 dB closer to the original (`cost.rs`). Below that Opus
+/// models the voice, with all it has.
+fn set_opus_bitrate(encoder: &mut Encoder, bitrate: i32) -> Result<(), &'static str> {
+    let (signal, complexity) = if bitrate >= 40_000 { (opus2::Signal::Music, 5) } else { (opus2::Signal::Voice, 10) };
+    encoder.set_bitrate(Bitrate::Bits(bitrate)).map_err(|_| "Opus bitrate configuration failed")?;
+    encoder.set_signal(signal).map_err(|_| "Opus signal configuration failed")?;
+    encoder.set_complexity(complexity).map_err(|_| "Opus complexity configuration failed")
 }
 
 /// A gap between media ticks from which the call starts over instead of catching up.
@@ -810,7 +813,7 @@ pub(crate) async fn run(
     credentials: Credentials,
     url: String,
     capture: Receiver<Frame>,
-    playback: SyncSender<crate::Stereo>,
+    playback: impl Fn(crate::Stereo),
     mut controls: watch::Receiver<Controls>,
     emit: impl Fn(Status),
     identity: Arc<Identity>,
@@ -906,8 +909,7 @@ pub(crate) async fn run(
     let mut timestamp = u32::from_be_bytes([random[2], random[3], random[4], random[5]]);
     let mut packet = [0u8; MAX_PACKET + 1];
     let mut encoded = [0u8; 1275];
-    let mut stereo = [0.0f32; 1_920];
-    let mut soft_clip = SoftClip::new(Channels::Stereo);
+    let mut soft_clip = SoftClip::new(Channels::Mono);
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     // A late wake-up (a game using every core) replays the missed ticks at once: queued
     // microphone frames are still sent and the speech that arrived meanwhile is still
@@ -1252,7 +1254,7 @@ pub(crate) async fn run(
                 let control = *controls.borrow();
                 if control.bitrate != encoder_bitrate {
                     encoder_bitrate = control.bitrate;
-                    encoder.set_bitrate(Bitrate::Bits(encoder_bitrate)).map_err(|_| "Opus bitrate configuration failed")?;
+                    set_opus_bitrate(&mut encoder, encoder_bitrate)?;
                 }
                 // Preserve ordinary callback batches. Only a real stall (four packet
                 // intervals) discards queued speech; mute/security gates always flush.
@@ -1305,14 +1307,12 @@ pub(crate) async fn run(
                 }
                 if enabled && (active || silence > 0) {
                     let data = match latest {
-                        Some(frame) if active => {
-                            for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
-                                let sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
-                                pair[0] = sample;
-                                pair[1] = sample;
+                        Some(mut frame) if active => {
+                            for sample in &mut frame {
+                                *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
                             }
-                            soft_clip.apply(&mut stereo);
-                            let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Opus encoding failed")?;
+                            soft_clip.apply(&mut frame);
+                            let length = encoder.encode_float(&frame, &mut encoded).map_err(|_| "Opus encoding failed")?;
                             dave.encrypt_opus(&encoded[..length])?
                         }
                         _ => {
@@ -1358,8 +1358,7 @@ pub(crate) async fn run(
                     // one of them is heard talking ("Stream Attenuation").
                     let talking = mixer.heard_speaking(&control.user_volumes);
                     if let Some(frame) = streams.mix(frame, true, stalled, talking) {
-                        // A full playback queue drops this frame rather than stalling the clock.
-                        let _ = playback.try_send(frame);
+                        playback(frame);
                     }
                     if !heard && remote_audio {
                         heard = true;
@@ -1980,7 +1979,7 @@ mod tests {
         assert!(speaking_changes(&[4], &[4]).is_empty());
     }
     #[test]
-    fn opus_encode_decode_round_trip_at_48k_stereo_20ms() {
+    fn opus_encode_decode_round_trip_at_48k_mono_20ms() {
         let mut encoder = opus_encoder().unwrap();
         let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
         let mut stereo_decoder = Decoder::new(48_000, Channels::Stereo).unwrap();
@@ -1988,16 +1987,14 @@ mod tests {
         let mut out_stereo = [0.0; 1920];
         let mut peak = 0.0f32;
         for frame in 0..10 {
-            let input = std::array::from_fn::<_, 1920, _>(|i| {
-                ((frame * 960 + i / 2) as f32 * 0.06).sin() * 0.3
-            });
+            let input = std::array::from_fn::<_, 960, _>(|i| ((frame * 960 + i) as f32 * 0.06).sin() * 0.3);
             let mut encoded = [0; 1275];
             let length = encoder.encode_float(&input, &mut encoded).unwrap();
             // 64 kbit/s: about 160 bytes per 20 ms packet.
             assert!(length < 400, "{length}");
             assert_eq!(
                 opus2::packet::get_nb_channels(&encoded[..length]).unwrap(),
-                Channels::Stereo
+                Channels::Mono
             );
             assert_eq!(
                 decoder

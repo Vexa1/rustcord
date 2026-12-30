@@ -227,7 +227,7 @@ async fn local_voice_exchange(guild: bool) {
             .unwrap();
         assert_eq!(
             opus2::packet::get_nb_channels(&encoded).unwrap(),
-            Channels::Stereo
+            Channels::Mono
         );
         assert!(encoded.len() < 1275);
         let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
@@ -311,7 +311,7 @@ async fn local_voice_exchange(guild: bool) {
         local_credentials(if guild { 30 } else { 3 }),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         move |status| {
             let _ = status_tx.send(status);
@@ -526,7 +526,7 @@ async fn local_voice_peer_disconnect_enters_waiting_without_timeout() {
         local_credentials(3),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         move |status| {
             let _ = status_tx.send(status);
@@ -593,7 +593,7 @@ async fn unreachable_or_refusing_voice_servers_fail_instead_of_hanging() {
             local_credentials(3),
             format!("ws://{address}"),
             capture,
-            playback,
+            move |frame| _ = playback.try_send(frame),
             control_rx,
             |_| {},
             crate::crypto::Identity::generate(),
@@ -636,7 +636,7 @@ async fn unreachable_or_refusing_voice_servers_fail_instead_of_hanging() {
         local_credentials(3),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         |_| {},
         crate::crypto::Identity::generate(),
@@ -729,7 +729,7 @@ async fn lost_discovery_probes_are_repeated_and_a_normal_close_resumes() {
         local_credentials(3),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         |_| {},
         crate::crypto::Identity::generate(),
@@ -860,7 +860,7 @@ async fn a_peers_camera_keeps_decoding_complete_pictures_after_a_gap() {
         local_credentials(3),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         |_| {},
         crate::crypto::Identity::generate(),
@@ -1052,7 +1052,7 @@ async fn our_camera_is_announced_encrypted_and_sent() {
         local_credentials(3),
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         control_rx,
         |_| {},
         crate::crypto::Identity::generate(),
@@ -1143,7 +1143,7 @@ async fn call_after_resume(after: AfterResume) -> Option<Result<(), &'static str
             local_credentials(3),
             format!("ws://{address}"),
             capture,
-            playback,
+            move |frame| _ = playback.try_send(frame),
             control_rx,
             |_| {},
             crate::crypto::Identity::generate(),
@@ -1212,7 +1212,7 @@ async fn call_ends_with(stage: bool, version: Value, next: Option<Value>) -> Res
             Credentials { stage, ..local_credentials(30) },
             format!("ws://{address}"),
             capture,
-            playback,
+            move |frame| _ = playback.try_send(frame),
             controls,
             |_| {},
             crate::crypto::Identity::generate(),
@@ -1306,7 +1306,7 @@ async fn a_crowded_stage_without_dave_carries_audio_both_ways() {
         Credentials { stage: true, ..local_credentials(30) },
         format!("ws://{address}"),
         capture,
-        playback,
+        move |frame| _ = playback.try_send(frame),
         controls,
         move |status| {
             let _ = status_tx.send(status);

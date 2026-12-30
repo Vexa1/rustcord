@@ -64,6 +64,9 @@ struct Ctl {
     paused: AtomicBool,
     /// Position (seconds) the picture should jump to.
     seek: Mutex<Option<f64>>,
+    /// Where the seek bar is being dragged (seconds), and when it last said so.
+    #[cfg(target_os = "macos")]
+    scrub: Mutex<Option<(f64, Instant)>>,
     /// Bumped on every seek: sound decoded for an older position is dropped.
     audio_gen: AtomicU64,
     /// Where the sound should resume: (seconds, generation). Set when the
@@ -695,9 +698,23 @@ impl VideoPlayer {
         self.seek_to(d * fraction.clamp(0.0, 1.0) as f64);
     }
 
+    /// The seek bar is being dragged over `fraction`: show about what is there.
+    #[cfg(target_os = "macos")]
+    pub fn scrub(&mut self, fraction: f32) {
+        let Some(d) = self.shared.lock().ok().and_then(|s| s.duration) else { return };
+        if let Ok(mut s) = self.ctl.scrub.lock() {
+            *s = Some((d * f64::from(fraction.clamp(0.0, 1.0)), Instant::now()));
+        }
+        self.ctl.wake();
+    }
+
     fn seek_to(&mut self, secs: f64) {
         // The sound falls silent now and resumes when the picture gets there.
         self.ctl.audio_gen.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if let Ok(mut s) = self.ctl.scrub.lock() {
+            *s = None;
+        }
         if let Ok(mut s) = self.ctl.seek.lock() {
             *s = Some(secs);
         }
@@ -1029,6 +1046,19 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     crate::video::mp4_frames_ctl(crate::video::MediaSrc::Url(source), &scale, &mut seek, &mut on_duration, &mut on_frame)
 }
 
+/// How long until the next picture is worth a look, when the video stands at `now` and its
+/// last picture was for `last`, `gap` seconds after the one before (`None`: not known yet).
+/// Slept through to just that moment, so each picture stays on screen equally long.
+#[cfg(any(target_os = "macos", test))]
+fn next_look(now: f64, last: Option<f64>, gap: Option<f64>, speed: f64) -> Duration {
+    /// No display RustCord paints videos on needs more than about this many a second.
+    const FASTEST: f64 = 1.0 / 62.0;
+    let (Some(last), Some(gap)) = (last, gap) else { return Duration::from_millis(4) };
+    let wait = (last + gap.max(FASTEST * speed) - now) / speed;
+    // (Pausing and jumping are looked at in between.)
+    Duration::from_secs_f64(wait.clamp(0.0015, 0.016))
+}
+
 /// macOS plays the video, sound and all, and keeps the two in step; its pictures stay in the
 /// graphics card's memory. Here they are only fetched as their time comes.
 #[cfg(target_os = "macos")]
@@ -1037,6 +1067,7 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     use macvideo::player::{Player, State};
     let stopped = || ctl.stop.load(Ordering::Relaxed);
     let seek_pending = || ctl.seek.lock().map(|s| s.is_some()).unwrap_or(false);
+    macvideo::awake::urgent_thread();
     let player = Player::open(source).ok_or("macOS couldn't open it")?;
     let duration = loop {
         if stopped() {
@@ -1055,18 +1086,34 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     let mut settled = false;
     let (mut playing, mut ran, mut volume, mut speed) = (false, false, None, 1.0);
     let mut last: Option<f64> = None;
-    let mut nap = Duration::from_millis(8);
+    let mut gap: Option<f64> = None;
     let mut waiting_since: Option<Instant> = None;
+    // Only while it plays: macOS then runs these naps to the moment.
+    let mut awake = None;
+    let mut scrubbed: Option<f64> = None;
+    let mut sought = Instant::now();
+    // The place the last exact jump goes to hasn't been reached.
+    let mut jumping = false;
     while !stopped() {
-        if let Some(to) = ctl.seek.lock().ok().and_then(|mut s| s.take()) {
+        // The seek bar being dragged: one quick jump after the other, always to where it
+        // is by then. (Let go of without a word, by its video scrolling away: forgotten.)
+        let scrub = ctl.scrub.lock().ok().and_then(|s| *s).filter(|(_, at)| at.elapsed() < Duration::from_secs(1)).map(|(to, _)| to);
+        // (Jumps by key come faster than pictures: each gets a moment to show its own.)
+        let may_seek = !player.seeking() || sought.elapsed() > Duration::from_millis(250);
+        if let Some(to) = may_seek.then(|| ctl.seek.lock().ok().and_then(|mut s| s.take())).flatten() {
             player.seek(to);
-            (settled, ran, last) = (false, false, None);
+            sought = Instant::now();
+            (settled, ran, last, jumping, scrubbed) = (false, false, None, true, None);
+        } else if let Some(to) = scrub.filter(|to| !player.seeking() && scrubbed.is_none_or(|was| (was - to).abs() > 0.02)) {
+            player.seek_near(to);
+            (settled, ran, last, jumping, scrubbed) = (false, false, None, false, Some(to));
         }
+        jumping &= player.seeking();
         let wanted = ctl.volume.load(Ordering::Relaxed);
         if volume.replace(wanted) != Some(wanted) {
             player.set_volume(f32::from_bits(wanted));
         }
-        let play = !ctl.paused.load(Ordering::Relaxed);
+        let play = !ctl.paused.load(Ordering::Relaxed) && scrub.is_none();
         let faster = std::mem::replace(&mut speed, ctl.speed()) != speed;
         if play != playing || (play && faster && player.running()) {
             if play != playing {
@@ -1074,18 +1121,21 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
             }
             playing = play;
             if play {
+                awake.get_or_insert_with(macvideo::awake::Awake::new);
                 player.play(speed);
             } else {
+                awake = None;
                 player.pause();
             }
         }
-        if let Some((picture, at)) = player.picture() {
+        // (What still comes from before a jump isn't shown.)
+        if let Some((picture, at)) = (!jumping && !seek_pending()).then(|| player.picture()).flatten() {
             settled = true;
             let image = VideoImage { size: [picture.width(), picture.height()], pixels: VideoPixels::Surface(picture), mirrored: false };
             show(shared, ctx, live, image, at);
-            // Look twice for each picture: 60 a second need it every 8 ms, 24 every 16.
-            if let Some(gap) = last.map(|last| at - last).filter(|gap| *gap > 0.0) {
-                nap = Duration::from_secs_f64((gap / 2.0 / f64::from(speed)).clamp(0.004, 0.016));
+            // (A picture left out makes one gap longer: the shortest is the video's own.)
+            if let Some(new) = last.map(|last| at - last).filter(|new| *new > 0.001) {
+                gap = Some(gap.map_or(new, |gap| if new > gap * 3.0 { new } else { gap.min(new) }));
             }
             last = Some(at);
         }
@@ -1098,7 +1148,7 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
             if ctl.looped.load(Ordering::Relaxed) {
                 player.seek(0.0);
                 player.play(speed);
-                (settled, ran, last) = (false, false, None);
+                (settled, ran, last, jumping) = (false, false, None, true);
                 continue;
             }
             return Ok(());
@@ -1121,10 +1171,11 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
                 }
             }
         }
-        if !playing && settled {
-            ctl.wait_while(|| ctl.paused.load(Ordering::Relaxed) && !stopped() && !seek_pending());
+        if !playing && settled && scrub.is_none() {
+            let scrubbing = || ctl.scrub.lock().is_ok_and(|s| s.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(1)));
+            ctl.wait_while(|| ctl.paused.load(Ordering::Relaxed) && !stopped() && !seek_pending() && !scrubbing());
         } else {
-            std::thread::sleep(nap);
+            std::thread::sleep(next_look(player.now().unwrap_or(0.0), last.filter(|_| running), gap, f64::from(speed)));
         }
     }
     Ok(())
@@ -1157,6 +1208,22 @@ pub fn fmt_time(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_picture_is_looked_for_at_its_time() {
+        let ms = |now, last, gap, speed| next_look(now, last, gap, speed).as_secs_f64() * 1000.0;
+        // Nothing known yet: often.
+        assert_eq!(ms(1.0, None, None, 1.0), 4.0);
+        // 30 a second: in two naps, the second just as long as is left.
+        assert_eq!(ms(1.0, Some(1.0), Some(1.0 / 30.0), 1.0), 16.0);
+        assert!((ms(1.025, Some(1.0), Some(1.0 / 30.0), 1.0) - 8.33).abs() < 0.1);
+        // Late: right away, without spinning.
+        assert_eq!(ms(1.1, Some(1.0), Some(1.0 / 30.0), 1.0), 1.5);
+        // 60 a second three times as fast: not all 180.
+        assert!((ms(1.0, Some(1.0), Some(1.0 / 60.0), 3.0) - 16.0).abs() < 0.2);
+        // Slowed down, there is more time for each.
+        assert!((ms(1.01, Some(1.0), Some(1.0 / 60.0), 0.5) - 13.3).abs() < 0.1);
+    }
 
     /// A mono sound at 100 samples a second, fed from `rx`.
     fn source(rx: Receiver<Block>, ctl: &Arc<Ctl>) -> StreamSource {

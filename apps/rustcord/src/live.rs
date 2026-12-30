@@ -7,7 +7,7 @@
 use eframe::egui::epaint::VideoImage;
 use eframe::egui::{self, TextureHandle, TextureId};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What is written around the picture (its frame rate, how far a video is)
 /// is drawn again this often.
@@ -21,8 +21,6 @@ struct Inner {
     texture: Option<(TextureId, [usize; 2])>,
     /// The newest picture that went to the screen by itself.
     shown: Option<u64>,
-    /// When the app's UI was last asked to run.
-    ui: Option<Instant>,
 }
 
 impl Live {
@@ -39,14 +37,13 @@ impl Live {
             inner.shown = Some(seq);
             eframe::live::show(id, image);
         }
-        let now = Instant::now();
-        let ui = texture.is_none() || inner.ui.is_none_or(|at| now - at >= AROUND);
-        if ui {
-            inner.ui = Some(now);
-        }
         drop(inner);
-        if ui {
+        if texture.is_none() {
             ctx.request_repaint();
+        } else {
+            // (egui keeps one such request until the UI runs, so the last picture has one
+            // too: a preview is asked for by the UI, which would else never ask again.)
+            ctx.request_repaint_after(AROUND);
         }
     }
 

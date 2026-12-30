@@ -5,7 +5,11 @@
 //! Names and the messages already in memory are found as you type, without
 //! asking Discord anything. Enter asks Discord's own message search: once
 //! for each place, two at a time and never more than [`MOST_PLACES`], each
-//! place's results showing as they come.
+//! place's results showing as they come. Further pages are asked for when
+//! the list is scrolled to them, or one is picked at the bottom.
+
+mod calendar;
+mod pages;
 
 use super::paint_avatar;
 use super::switcher::{Found, Index, Mode};
@@ -13,22 +17,30 @@ use crate::app::RustCord;
 use crate::backend::Command;
 use crate::i18n::{tr, trf};
 use crate::style::{bold_font, icon, icon_font, medium, Theme, POPOUT_SHADOW};
-use discord::http::{SearchQuery, SEARCH_PAGE};
+use discord::http::{SearchQuery, SearchSort, SEARCH_PAGE};
 use discord::model::{channel_kind, Id, Message};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Pos2, Rect, Rounding, Sense, Stroke, TextEdit, Ui};
-use std::collections::{HashMap, VecDeque};
+use chrono::{Datelike, NaiveDate};
+use pages::Pages;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// The places one search asks at most: with more servers than this, those
 /// something happened in last (your DMs always count).
 const MOST_PLACES: usize = 10;
-/// Discord is asked about this many places at once.
-const AT_ONCE: usize = 2;
 /// Names shown above the messages.
 const MOST_NAMES: usize = 6;
 /// Messages in memory shown before Discord is asked.
 const MOST_LOCAL: usize = 100;
 const LEFT: f32 = 236.0;
+/// A row's height: a name's, and a message's.
+const NAME_ROW: f32 = 40.0;
+const HIT_ROW: f32 = 58.0;
+const PAGE: usize = SEARCH_PAGE as usize;
+
+/// What a message can be asked to have: the button, and the names Discord's
+/// search has for it.
+const KINDS: [(&str, &[&str]); 4] = [("Media", &["image", "video"]), ("Links", &["link"]), ("Files", &["file"]), ("Audio", &["sound"])];
 
 /// Your DMs (`None`) or a server.
 type Place = Option<Id>;
@@ -48,9 +60,44 @@ struct Scope {
     /// Only these channels (or DMs) of a place.
     within: HashMap<Place, Vec<Id>>,
     people: Vec<Id>,
+    /// Only messages with one of these ([`KINDS`]).
+    kinds: [bool; KINDS.len()],
+    /// Only from these days.
+    days: Option<calendar::Span>,
+    /// The first message comes first, not the latest.
+    first: bool,
 }
 
 impl Scope {
+    /// Whether anything but the place narrows it down: there is something to
+    /// look for without a word typed.
+    fn narrowed(&self) -> bool {
+        !self.people.is_empty() || self.kinds.contains(&true) || self.days.is_some()
+    }
+
+    /// The same places and people?
+    fn same_places(&self, other: &Self) -> bool {
+        (&self.places, &self.within, &self.people) == (&other.places, &other.within, &other.people)
+    }
+
+    fn has(&self) -> impl Iterator<Item = &'static str> + '_ {
+        KINDS.iter().zip(self.kinds).filter(|(_, on)| *on).flat_map(|((_, names), _)| names.iter().copied())
+    }
+
+    /// The IDs messages of the days picked are from, and end before.
+    fn ids(&self) -> (Option<Id>, Option<Id>) {
+        let Some((from, to)) = self.days else { return (None, None) };
+        (super::search::day_start(from), to.succ_opt().and_then(super::search::day_start))
+    }
+
+    fn fits(&self, m: &Message) -> bool {
+        let (from, until) = self.ids();
+        (self.people.is_empty() || self.people.contains(&m.author.id))
+            && (!self.kinds.contains(&true) || self.has().any(|what| has(m, what)))
+            && from.is_none_or(|id| m.id >= id)
+            && until.is_none_or(|id| m.id < id)
+    }
+
     fn covers(&self, place: Place, channel: Id) -> bool {
         (self.places.is_empty() || self.places.contains(&place)) && self.within.get(&place).is_none_or(|only| only.contains(&channel))
     }
@@ -83,6 +130,20 @@ fn toggle(list: &mut Vec<Id>, id: Id) {
     }
 }
 
+/// Whether a message has what Discord's search calls `what`.
+pub fn has(m: &Message, what: &str) -> bool {
+    let embed = |kinds: &[&str]| m.embeds.iter().any(|e| e.kind.as_deref().is_some_and(|k| kinds.contains(&k)));
+    let video = |a: &discord::model::Attachment| crate::video_player::is_video(&a.filename, a.content_type.as_deref());
+    match what {
+        "image" => m.attachments.iter().any(|a| a.is_image()) || embed(&["image", "gifv"]),
+        "video" => m.attachments.iter().any(video) || embed(&["video"]),
+        "sound" => m.attachments.iter().any(|a| crate::audio::is_audio(&a.filename, a.content_type.as_deref())),
+        "file" => !m.attachments.is_empty(),
+        "link" => m.content.contains("https://") || m.content.contains("http://"),
+        _ => false,
+    }
+}
+
 /// A message found.
 struct Hit {
     channel: Id,
@@ -94,6 +155,10 @@ struct Hit {
     text: String,
     /// What was typed, in `text`.
     marked: Option<Range<usize>>,
+    /// Its picture, made small.
+    thumb: Option<String>,
+    /// From memory: Discord didn't name it (yet).
+    local: bool,
 }
 
 struct Name {
@@ -107,24 +172,17 @@ struct Name {
 /// A search sent to Discord.
 struct Run {
     query: String,
-    scope: Scope,
     /// Its number: answers to an earlier one are dropped.
     number: u64,
-    /// Places not asked yet, and how many results come before the page wanted.
-    waiting: VecDeque<(Place, u32)>,
-    asked: usize,
-    /// Places with more results than shown: where their next page starts.
-    more: Vec<(Place, u32)>,
-    total: u64,
+    places: Vec<Place>,
+    pages: Pages,
+    /// This many results are to be there.
+    want: usize,
+    /// The result to scroll to once it is.
+    goto: Option<usize>,
     failed: Vec<String>,
     /// Servers left out (see [`MOST_PLACES`]).
     left_out: usize,
-}
-
-impl Run {
-    fn busy(&self) -> bool {
-        self.asked > 0 || !self.waiting.is_empty()
-    }
 }
 
 /// The open window.
@@ -137,6 +195,8 @@ pub struct Universal {
     pick: Option<(Pick, Pos2, String)>,
     /// The pass it opened in: that click isn't one outside it.
     picked_at: u64,
+    /// The calendar: where, and the month it shows (its first day).
+    calendar: Option<(Pos2, NaiveDate)>,
     index: Option<Index>,
     /// What `names` and `hits` were made for.
     asked: Option<(String, Scope)>,
@@ -145,6 +205,10 @@ pub struct Universal {
     run: Option<Run>,
     sel: usize,
     runs: u64,
+    /// Enter came along with the last letters: it counts once they are looked for.
+    entered: bool,
+    /// The page scrolled to (from 1).
+    page: u32,
 }
 
 impl Universal {
@@ -244,6 +308,8 @@ impl RustCord {
             time: super::format_timestamp(&m.timestamp),
             text: if text.is_empty() { tr("Attachment").to_string() } else { text },
             marked,
+            thumb: super::forum::thumbnail(m, 88, self.sensitive_mask(m), self.store.age.scan_version).filter(|(_, scan)| *scan == crate::sensitive::Scan::Clear).map(|(url, _)| url),
+            local: true,
         }
     }
 
@@ -251,10 +317,10 @@ impl RustCord {
     fn universal_local(&self, u: &mut Universal, q: &str) {
         u.names.clear();
         u.hits.clear();
-        if q.is_empty() && u.scope.people.is_empty() {
+        if q.is_empty() && !u.scope.narrowed() {
             return;
         }
-        if !q.is_empty() && u.scope.people.is_empty() {
+        if !q.is_empty() && !u.scope.narrowed() {
             let scope = &u.scope;
             let index = u.index.get_or_insert_with(|| {
                 let mut index = self.switcher_index();
@@ -268,17 +334,41 @@ impl RustCord {
             // (Not each channel of a server for the server's name.)
             let named = |n: &Name| find(&n.label, q).is_some() || (matches!(n.to, Found::Friend(_)) && find(&n.sub, q).is_some());
             u.names = index.search(Mode::All, q).into_iter().filter_map(|found| self.universal_name(found)).filter(named).take(MOST_NAMES).collect();
+            if u.scope.places.is_empty() {
+                self.universal_strangers(&mut u.names, q);
+            }
         }
         let mut found: Vec<&Message> = Vec::new();
         for (channel, cm) in self.store.messages.iter() {
             if !u.scope.covers(self.place_of(*channel), *channel) {
                 continue;
             }
-            let fits = |m: &&Message| (u.scope.people.is_empty() || u.scope.people.contains(&m.author.id)) && (q.is_empty() || find(&m.content, q).is_some());
-            found.extend(cm.list.iter().rev().filter(fits).take(MOST_LOCAL));
+            let fits = |m: &&Message| u.scope.fits(m) && (q.is_empty() || find(&m.content, q).is_some());
+            if u.scope.first {
+                found.extend(cm.list.iter().filter(fits).take(MOST_LOCAL));
+            } else {
+                found.extend(cm.list.iter().rev().filter(fits).take(MOST_LOCAL));
+            }
         }
-        found.sort_unstable_by_key(|m| std::cmp::Reverse(m.id));
+        found.sort_unstable_by_key(|m| m.id);
+        if !u.scope.first {
+            found.reverse();
+        }
         u.hits = found.into_iter().take(MOST_LOCAL).map(|m| self.hit(m, q)).collect();
+    }
+
+    /// People who are neither friends nor in a DM with you, below those: a
+    /// click opens a DM with them just the same.
+    fn universal_strangers(&self, names: &mut Vec<Name>, q: &str) {
+        let me = self.store.me_id();
+        let known: std::collections::HashSet<Id> = (self.store.channels.values().filter(|c| c.kind == channel_kind::DM).filter_map(|c| c.recipients.first()).map(|u| u.id))
+            .chain(self.store.relationships.values().filter(|r| r.kind == 1).map(|r| r.id))
+            .collect();
+        let starts = |name: &str| find(name, q).is_some_and(|at| at.start == 0);
+        let found = self.store.users.values().filter(|u| Some(u.id) != me && !known.contains(&u.id) && (starts(u.display_name()) || starts(&u.username)));
+        let mut found: Vec<&discord::model::User> = found.collect();
+        found.sort_unstable_by_key(|u| (u.display_name().len(), u.id));
+        names.extend(found.into_iter().take(MOST_NAMES.saturating_sub(names.len())).filter_map(|u| self.universal_name(Found::Friend(u.id))));
     }
 
     fn universal_name(&self, found: Found) -> Option<Name> {
@@ -304,7 +394,7 @@ impl RustCord {
 
     /// Ask Discord: each place picked, else your DMs and the servers something
     /// happened in last.
-    fn universal_run(&self, u: &mut Universal, q: &str) {
+    fn universal_run(&self, u: &mut Universal) {
         let mut places = u.scope.places.clone();
         if places.is_empty() {
             let mut servers: Vec<(Option<Id>, Id)> = self.store.guild_order.iter().map(|g| (None, *g)).collect();
@@ -319,15 +409,24 @@ impl RustCord {
         }
         let left_out = places.len().saturating_sub(MOST_PLACES);
         places.truncate(MOST_PLACES);
+        self.universal_start(u, places, left_out, 0);
+    }
+
+    /// Ask from page `start` (0: the first) on. (Another only with one place.)
+    fn universal_start(&self, u: &mut Universal, places: Vec<Place>, left_out: usize, start: u32) {
         u.runs += 1;
+        if start > 0 {
+            u.hits.clear();
+        }
+        u.page = start + 1;
         u.run = Some(Run {
-            query: q.to_string(),
-            scope: u.scope.clone(),
+            // (As typed, its case kept.)
+            query: u.query.trim().to_string(),
             number: u.runs,
-            waiting: places.into_iter().map(|p| (p, 0)).collect(),
-            asked: 0,
-            more: Vec::new(),
-            total: 0,
+            pages: Pages::new(places.iter().copied(), u.scope.first, start),
+            places,
+            want: PAGE,
+            goto: (start > 0).then_some(0),
             failed: Vec::new(),
             left_out,
         });
@@ -336,13 +435,16 @@ impl RustCord {
 
     fn universal_ask(&self, u: &mut Universal) {
         let Some(run) = &mut u.run else { return };
-        while run.asked < AT_ONCE {
-            let Some((place, offset)) = run.waiting.pop_front() else { return };
-            run.asked += 1;
+        while let Some((place, offset)) = run.pages.ask(run.pages.ready(&u.hits, |h| h.msg), run.want) {
+            let (min_id, max_id) = u.scope.ids();
             let filters = SearchQuery {
                 content: run.query.clone(),
-                author_id: run.scope.people.clone(),
-                channel_id: run.scope.within.get(&place).cloned().unwrap_or_default(),
+                author_id: u.scope.people.clone(),
+                has: u.scope.has().map(str::to_string).collect(),
+                channel_id: u.scope.within.get(&place).cloned().unwrap_or_default(),
+                min_id,
+                max_id,
+                sort: if u.scope.first { SearchSort::Oldest } else { SearchSort::Newest },
                 offset,
                 ..Default::default()
             };
@@ -353,33 +455,53 @@ impl RustCord {
     pub fn universal_found(&mut self, number: u64, place: Place, offset: u32, result: Result<(u64, Vec<Message>), String>) {
         let Some(mut u) = self.universal.take() else { return };
         if let Some(run) = u.run.as_mut().filter(|r| r.number == number) {
-            run.asked -= 1;
             match result {
                 Ok((total, found)) => {
-                    if offset == 0 {
-                        run.total += total;
-                    }
-                    let next = offset + SEARCH_PAGE;
-                    if u64::from(next) < total && !found.is_empty() {
-                        run.more.push((place, next));
-                    }
+                    let ids = found.iter().map(|m| m.id);
+                    run.pages.came(place, offset, total, if u.scope.first { ids.max() } else { ids.min() });
                     let q = run.query.to_lowercase();
+                    let there: HashMap<Id, usize> = u.hits.iter().enumerate().map(|(i, h)| (h.msg, i)).collect();
                     // (The demo answers every place with all it has.)
-                    let fresh: Vec<Hit> = found
-                        .iter()
-                        .filter(|m| !self.demo || run.scope.covers(self.place_of(m.channel_id), m.channel_id))
-                        .filter(|m| !u.hits.iter().any(|h| h.msg == m.id))
-                        .map(|m| self.hit(m, &q))
-                        .collect();
-                    u.hits.extend(fresh);
-                    u.hits.sort_by_key(|h| std::cmp::Reverse(h.msg));
+                    for m in found.iter().filter(|m| !self.demo || u.scope.covers(self.place_of(m.channel_id), m.channel_id)) {
+                        match there.get(&m.id) {
+                            Some(i) => u.hits[*i].local = false,
+                            None => u.hits.push(Hit { local: false, ..self.hit(m, &q) }),
+                        }
+                    }
                 }
-                Err(e) => run.failed.push(e),
+                Err(e) => {
+                    run.pages.failed(place);
+                    run.failed.push(e);
+                }
             }
+            // Discord's list is the whole one now: what is only in memory (its search
+            // goes by whole words) would shift the pages.
+            if run.pages.complete() {
+                u.hits.retain(|h| !h.local);
+            }
+            run.pages.sort(&mut u.hits, |h| h.msg);
             self.universal_ask(&mut u);
         }
         self.universal = Some(u);
         self.ctx.request_repaint();
+    }
+
+    /// Go to `page` (from 1): there already, a scroll away, or to be asked for.
+    fn universal_page(&self, u: &mut Universal, page: u32) {
+        let Some(run) = &mut u.run else { return };
+        let ready = run.pages.ready(&u.hits, |h| h.msg);
+        let row = (page - 1).checked_sub(run.pages.start).map(|p| p as usize * PAGE);
+        match row {
+            Some(row) if row < ready || !run.pages.single() || row == ready => {
+                run.want = run.want.max(row + PAGE);
+                run.goto = Some(row);
+                self.universal_ask(u);
+            }
+            _ => {
+                let (places, left_out) = (std::mem::take(&mut run.places), run.left_out);
+                self.universal_start(u, places, left_out, page - 1);
+            }
+        }
     }
 
     pub fn universal_ui(&mut self, ctx: &egui::Context) {
@@ -390,22 +512,27 @@ impl RustCord {
         let fresh = ctx.cumulative_pass_nr() <= u.opened + 1;
         egui::Area::new(egui::Id::new("universal_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let r = ui.allocate_exact_size(screen.size(), Sense::click()).1;
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-            close |= super::pressed_with_mouse(&r) && u.pick.is_none() && !fresh;
+            // (Nothing is darkened: a click beside the window just closes it.)
+            close |= super::pressed_with_mouse(&r) && u.pick.is_none() && u.calendar.is_none() && !fresh;
         });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             // (The list on top goes first.)
-            close |= u.pick.take().is_none();
+            close |= u.pick.take().is_none() && u.calendar.take().is_none();
         }
 
         // Found again when the text or the places change, not each frame.
         let q = u.query.trim().to_lowercase();
         if !u.asked.as_ref().is_some_and(|(asked, scope)| *asked == q && *scope == u.scope) {
+            // Another filter or order for a search Discord has answered: asked again.
+            let again = u.run.is_some() && u.asked.as_ref().is_some_and(|(asked, scope)| *asked == q && scope.same_places(&u.scope)) && (!q.is_empty() || u.scope.narrowed());
             if u.asked.as_ref().is_none_or(|(_, scope)| *scope != u.scope) {
                 u.index = None;
             }
             (u.sel, u.run) = (0, None);
             self.universal_local(&mut u, &q);
+            if again {
+                self.universal_run(&mut u);
+            }
             u.asked = Some((q.clone(), u.scope.clone()));
         }
 
@@ -425,7 +552,8 @@ impl RustCord {
                 self.universal_results(&mut main, &t, &mut u, &q, fresh, &mut go, &mut jump);
             });
         });
-        self.universal_pick(ctx, &t, &mut u);
+        go = self.universal_pick(ctx, &t, &mut u).or(go);
+        universal_calendar(ctx, &t, &mut u);
 
         if let Some((channel, msg)) = jump {
             self.jump_to(channel, msg);
@@ -510,21 +638,31 @@ impl RustCord {
                 .hint_text(egui::RichText::new(tr("Search messages, channels, people and servers")).color(t.text_muted))
                 .desired_width(f32::INFINITY),
         );
-        if fresh || (u.pick.is_none() && !typed.has_focus()) {
+        // (Not while a page's number is typed at the bottom.)
+        if fresh || (u.pick.is_none() && ui.memory(|m| m.focused().is_none())) {
             typed.request_focus();
         }
         ui.add_space(8.0);
 
-        let can_ask = !q.is_empty() || !u.scope.people.is_empty();
-        let more = u.run.as_ref().is_some_and(|r| !r.busy() && !r.more.is_empty());
-        // The rows the arrow keys go through: ask Discord, names, messages, more.
-        let (names, hits) = (u.names.len(), u.hits.len());
+        self.universal_filters(ui, t, u);
+        ui.add_space(6.0);
+
+        let can_ask = !q.is_empty() || u.scope.narrowed();
+        // The rows the arrow keys go through: ask Discord, names, messages.
+        let ready = u.run.as_ref().map_or(u.hits.len(), |run| run.pages.ready(&u.hits, |h| h.msg));
+        let names = u.names.len();
         let ask = usize::from(can_ask && u.run.is_none());
-        let rows = ask + names + hits + usize::from(more);
-        let (up, down, enter) = match u.pick {
-            Some(_) => (false, false, false),
-            None => ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter))),
+        let rows = ask + names + ready;
+        let (up, down, enter) = match typed.has_focus() || typed.lost_focus() {
+            false => (false, false, false),
+            true => ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter))),
         };
+        let settled = u.query.trim().to_lowercase() == q;
+        if enter && !settled {
+            u.entered = true;
+            ui.ctx().request_repaint();
+        }
+        let enter = settled && (enter || std::mem::take(&mut u.entered));
         if down {
             u.sel += 1;
         }
@@ -542,9 +680,13 @@ impl RustCord {
             ui.painter().text(r.center() + vec2(0.0, 36.0), Align2::CENTER_CENTER, tr("Pick servers, channels or people on the left to narrow it down."), FontId::proportional(13.0), t.text_muted);
             return;
         }
-        if let Some(run) = &u.run {
+        let mut goto = None;
+        // The first or latest there is, not just the first found so far.
+        let mut badge = None;
+        let mut pages = (1, false);
+        if let Some(run) = &mut u.run {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let mut status = if run.busy() { tr("Searching…").to_string() } else { trf("{count} results", &[("count", &run.total)]) };
+            let mut status = if run.pages.begun() { trf("{count} results", &[("count", &run.pages.total())]) } else { tr("Searching…").to_string() };
             if run.left_out > 0 {
                 status += " · ";
                 status += &trf("{count} quieter servers left out: pick them on the left", &[("count", &run.left_out)]);
@@ -555,8 +697,21 @@ impl RustCord {
             }
             let color = if run.failed.is_empty() { t.text_muted } else { t.danger };
             line(ui, pos2(r.left() + 6.0, r.center().y), &status, FontId::proportional(12.5), color, r.width() - 12.0);
+            goto = run.goto.take_if(|row| *row < ready || !run.pages.busy()).filter(|_| ready > 0);
+            badge = (run.pages.start == 0 && run.pages.complete()).then(|| if u.scope.first { tr("First") } else { tr("Latest") });
+            pages = run.pages.count(ready);
         }
-        super::scroll::vertical().id_salt("universal_rows").auto_shrink([false, false]).show(ui, |ui| {
+        let paged = pages.0 > 1;
+        let head = (ask + names) as f32 * NAME_ROW;
+        let mut area = super::scroll::vertical().id_salt("universal_rows").auto_shrink([false, false]);
+        if paged {
+            area = area.max_height((ui.available_height() - 44.0).max(HIT_ROW));
+        }
+        if let Some(row) = goto {
+            // (The first page with the names above it.)
+            area = area.vertical_scroll_offset(if row == 0 { 0.0 } else { head + row as f32 * HIT_ROW });
+        }
+        let shown = area.show(ui, |ui| {
             let mut row = |ui: &mut Ui, at: usize, height: f32| {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
                 if at == sel && moved {
@@ -572,8 +727,9 @@ impl RustCord {
                 shown.then_some(r)
             };
             if ask == 1 {
-                if let Some(r) = row(ui, 0, 40.0) {
+                if let Some(r) = row(ui, 0, NAME_ROW) {
                     let label = match u.query.trim() {
+                        "" if u.scope.people.is_empty() => tr("Search all messages").to_string(),
                         "" => trf("Search all messages from {name}", &[("name", &self.names_of(&u.scope.people))]),
                         q => trf("Search all messages for “{query}”", &[("query", &q)]),
                     };
@@ -583,7 +739,7 @@ impl RustCord {
                 }
             }
             for (i, name) in u.names.iter().enumerate() {
-                let Some(r) = row(ui, ask + i, 40.0) else { continue };
+                let Some(r) = row(ui, ask + i, NAME_ROW) else { continue };
                 let av = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(24.0, 24.0));
                 match (&name.avatar, name.glyph, name.to) {
                     (None, "", Found::Channel(_)) => super::paint_hashtag(ui.painter(), av.shrink(3.0), t.text_muted),
@@ -593,45 +749,105 @@ impl RustCord {
                 line(ui, pos2(r.left() + 40.0, r.center().y), &name.label, medium(15.0), t.header_primary, r.width() * 0.6);
                 line_right(ui, pos2(r.right() - 12.0, r.center().y), &name.sub, FontId::proportional(12.0), t.text_muted, r.width() * 0.3);
             }
-            for (i, hit) in u.hits.iter().enumerate() {
-                let Some(r) = row(ui, ask + names + i, 58.0) else { continue };
+            for (i, hit) in u.hits[..ready].iter().enumerate() {
+                let Some(mut r) = row(ui, ask + names + i, HIT_ROW) else { continue };
+                if let Some(url) = &hit.thumb {
+                    let picture = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(44.0, 44.0));
+                    ui.painter().rect_filled(picture, 6.0, crate::style::overlay(0.12));
+                    super::paint_cover(ui, picture, url, Rounding::same(6.0));
+                    r.max.x -= 52.0;
+                }
                 paint_avatar(ui, Rect::from_center_size(pos2(r.left() + 24.0, r.center().y), vec2(32.0, 32.0)), Some(hit.avatar.clone()), &hit.who);
                 let x = r.left() + 50.0;
                 let who = line(ui, pos2(x, r.top() + 19.0), &hit.who, medium(14.5), t.header_primary, r.width() * 0.3);
-                let time = ui.painter().text(pos2(who.right() + 8.0, r.top() + 20.0), Align2::LEFT_CENTER, &hit.time, FontId::proportional(11.5), t.text_muted);
+                let mut time = ui.painter().text(pos2(who.right() + 8.0, r.top() + 20.0), Align2::LEFT_CENTER, &hit.time, FontId::proportional(11.5), t.text_muted);
+                if let Some(badge) = badge.filter(|_| i == 0) {
+                    let text = ui.painter().layout_no_wrap(badge.to_string(), medium(11.0), Color32::WHITE);
+                    time = Rect::from_min_size(pos2(time.right() + 8.0, r.top() + 11.0), text.size() + vec2(12.0, 4.0));
+                    ui.painter().rect_filled(time, 8.0, t.accent);
+                    ui.painter().galley(time.min + vec2(6.0, 2.0), text, Color32::WHITE);
+                }
                 line_right(ui, pos2(r.right() - 12.0, r.top() + 19.0), &hit.place, FontId::proportional(12.0), t.text_muted, (r.right() - 24.0 - time.right()).max(20.0));
                 marked_line(ui, t, pos2(x, r.top() + 40.0), hit, FontId::proportional(14.5), r.right() - 12.0 - x);
             }
-            if more {
-                if let Some(r) = row(ui, ask + names + hits, 40.0) {
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, tr("Load More"), medium(14.0), t.text_link);
+            let busy = u.run.as_ref().is_some_and(|run| run.pages.busy());
+            if busy {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), NAME_ROW), Sense::hover());
+                if ui.is_rect_visible(r) {
+                    egui::Spinner::new().size(18.0).color(t.text_muted).paint_at(ui, Rect::from_center_size(r.center(), vec2(18.0, 18.0)));
                 }
             }
-            if names + hits == 0 && u.run.as_ref().is_some_and(|r| !r.busy()) {
+            if names + ready == 0 && u.run.is_some() && !busy {
                 ui.add_space(60.0);
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, tr("Nothing found."), FontId::proportional(15.0), t.text_muted);
             }
         });
+        if let Some(run) = u.run.as_mut().filter(|run| run.pages.begun()) {
+            let (top, height) = (shown.state.offset.y, shown.inner_rect.height());
+            // More, well before the list's end comes into view.
+            let last = ((top + height - head) / HIT_ROW).max(0.0) as usize;
+            if last + PAGE / 2 > ready {
+                run.want = run.want.max(ready + 1);
+            }
+            let at = if top + height >= shown.content_size.y - 1.0 { ready.saturating_sub(1) } else { ((top + height / 2.0 - head) / HIT_ROW).max(0.0) as usize };
+            u.page = run.pages.start + (at / PAGE) as u32 + 1;
+        }
+        self.universal_ask(u);
+        if paged {
+            ui.add_space(6.0);
+            if let Some(page) = super::members::pager(ui, t, u.page.min(pages.0), pages.0, pages.1) {
+                self.universal_page(u, page);
+            }
+        }
         let Some(at) = chosen else { return };
         if at < ask {
-            // (What it's sent as keeps the case typed.)
-            let q = u.query.trim().to_string();
-            self.universal_run(u, &q);
+            self.universal_run(u);
         } else if at < ask + names {
             *go = Some(u.names[at - ask].to);
         } else if let Some(hit) = u.hits.get(at - ask - names) {
             *jump = Some((hit.channel, hit.msg));
-        } else if let Some(run) = &mut u.run {
-            run.waiting.extend(run.more.drain(..));
-            self.universal_ask(u);
+        }
+    }
+
+    /// The row under the search box: what messages have, from when, and which
+    /// come first.
+    fn universal_filters(&self, ui: &mut Ui, t: &Theme, u: &mut Universal) {
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let mut x = bar.left();
+        for (i, (name, _)) in KINDS.iter().enumerate() {
+            let r = chip(ui, t, pos2(x, bar.top()), None, tr(name), u.scope.kinds[i]);
+            if r.clicked() {
+                u.scope.kinds[i] ^= true;
+            }
+            x = r.rect.right() + 6.0;
+        }
+        let days = u.scope.days.map_or_else(|| tr("Any time").to_string(), calendar::words);
+        let r = chip(ui, t, pos2(x, bar.top()), Some(icon::CALENDAR), &days, u.scope.days.is_some());
+        if r.clicked() && u.calendar.take().is_none() {
+            let day = u.scope.days.map_or_else(calendar::today, |(_, to)| to);
+            u.calendar = Some((r.rect.left_bottom() + vec2(0.0, 6.0), day.with_day(1).unwrap_or(day)));
+            u.picked_at = ui.ctx().cumulative_pass_nr();
+        }
+        // From the right: which end of time the list starts at.
+        let mut right = bar.right();
+        for (name, first) in [(tr("First"), true), (tr("Latest"), false)] {
+            let w = chip_width(ui, None, name);
+            let tip = if first { tr("The first time it was said comes first") } else { tr("The last time it was said comes first") };
+            if chip(ui, t, pos2(right - w, bar.top()), None, name, u.scope.first == first).on_hover_text(tip).clicked() {
+                u.scope.first = first;
+            }
+            right -= w + 6.0;
         }
     }
 
     /// The list a right-click opens: channels, DMs or people, with a field to
-    /// find one.
-    fn universal_pick(&self, ctx: &egui::Context, t: &Theme, u: &mut Universal) {
-        let Some((pick, at, mut typed)) = u.pick.take() else { return };
+    /// find one. The box beside a person or a DM picks it, the name opens the
+    /// DM: that is returned.
+    fn universal_pick(&self, ctx: &egui::Context, t: &Theme, u: &mut Universal) -> Option<Found> {
+        let (pick, at, mut typed) = u.pick.take()?;
+        let me = self.store.me_id();
+        let mut open = None;
         let q = typed.trim().to_lowercase();
         let list = self.universal_choices(pick, &q, &u.scope);
         let picked = |scope: &Scope, id: Id| match pick {
@@ -657,7 +873,29 @@ impl RustCord {
                 super::scroll::vertical().id_salt("universal_choices").auto_shrink([false, false]).show_rows(ui, 34.0, list.len(), |ui, range| {
                     for (id, label, avatar) in &list[range] {
                         let glyph = if matches!(pick, Pick::Within(Some(_))) { "#" } else { "" };
-                        if where_row(ui, t, (glyph != "#").then(|| avatar.clone()), glyph, label, None, Some(picked(&u.scope, *id))).clicked() {
+                        let row = where_row(ui, t, (glyph != "#").then(|| avatar.clone()), glyph, label, None, Some(picked(&u.scope, *id)));
+                        // What the name opens. (You have no DM with yourself.)
+                        let to = match pick {
+                            Pick::People => Some(Found::Friend(*id)).filter(|_| Some(*id) != me),
+                            Pick::Within(None) => Some(Found::Channel(*id)),
+                            Pick::Within(Some(_)) => None,
+                        };
+                        let mut row = row;
+                        if let Some(to) = to {
+                            let name = row.rect.with_max_x(row.rect.right() - 34.0);
+                            let b = ui.interact(name, ui.id().with(("open", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                            if b.hovered() {
+                                let r = Rect::from_center_size(pos2(name.right() - 14.0, name.center().y), vec2(28.0, 28.0));
+                                ui.painter().rect_filled(r, 6.0, t.surface_high);
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::MESSAGE, icon_font(16.0), t.header_primary);
+                            }
+                            if b.clicked() {
+                                open = Some(to);
+                            }
+                            row = row.on_hover_text(tr("Only search here"));
+                        }
+                        if row.clicked() {
                             match pick {
                                 Pick::Within(place) => u.scope.toggle_within(place, *id),
                                 Pick::People => toggle(&mut u.scope.people, *id),
@@ -669,9 +907,10 @@ impl RustCord {
         });
         let outside = ctx.cumulative_pass_nr() > u.picked_at
             && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
-        if !outside {
+        if !outside && open.is_none() {
             u.pick = Some((pick, at, typed));
         }
+        open
     }
 
     /// What can be picked, those picked first.
@@ -717,6 +956,41 @@ impl RustCord {
             }
         }
     }
+}
+
+/// The calendar under the date button, while it is open.
+fn universal_calendar(ctx: &egui::Context, t: &Theme, u: &mut Universal) {
+    let Some((at, mut month)) = u.calendar.take() else { return };
+    let mut picked = false;
+    let area = egui::Area::new(egui::Id::new("universal_calendar")).order(Order::Tooltip).fixed_pos(at).constrain_to(ctx.screen_rect().shrink(8.0)).show(ctx, |ui| {
+        Frame::none().fill(t.surface_high).rounding(8.0).stroke(Stroke::new(1.0_f32, super::modal_border(t))).shadow(POPOUT_SHADOW).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+            ui.set_width(calendar::WIDTH);
+            picked = calendar::show(ui, t, &mut month, &mut u.scope.days);
+        });
+    });
+    let outside = ctx.cumulative_pass_nr() > u.picked_at && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
+    if !outside && !picked {
+        u.calendar = Some((at, month));
+    }
+}
+
+fn chip_width(ui: &Ui, glyph: Option<&str>, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_string(), medium(13.0), Color32::WHITE).size().x + 22.0 + if glyph.is_some() { 20.0 } else { 0.0 }
+}
+
+/// A filter to switch on and off, 28 px high, from `at`.
+fn chip(ui: &Ui, t: &Theme, at: Pos2, glyph: Option<&str>, label: &str, on: bool) -> egui::Response {
+    let r = Rect::from_min_size(at, vec2(chip_width(ui, glyph, label), 28.0));
+    let resp = ui.interact(r, ui.id().with(("chip", glyph, if glyph.is_some() { "" } else { label })), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    let (fill, edge) = if on { (t.accent, t.accent) } else { (if resp.hovered() { t.bg_hover } else { Color32::TRANSPARENT }, t.border_subtle) };
+    let color = if on { Color32::WHITE } else { t.text_normal };
+    ui.painter().rect(r, 14.0, fill, Stroke::new(1.0_f32, edge));
+    if let Some(glyph) = glyph {
+        ui.painter().text(pos2(r.left() + 19.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(14.0), color);
+    }
+    ui.painter().text(pos2(r.right() - 11.0, r.center().y), Align2::RIGHT_CENTER, label, medium(13.0), color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn heading(ui: &mut Ui, t: &Theme, text: &str) {
@@ -828,6 +1102,27 @@ mod tests {
         scope.toggle_within(server, channel);
         scope.toggle(server);
         assert!(scope == Scope::default());
+    }
+
+    #[test]
+    fn media_and_days_narrow_messages_down() {
+        let message = |id: u64, v: serde_json::Value| {
+            let mut m = serde_json::json!({ "id": id.to_string(), "channel_id": "1", "content": "see https://example.com", "timestamp": "2026-12-05T12:00:00Z", "author": { "id": "7", "username": "a" } });
+            m["attachments"] = v;
+            serde_json::from_value::<Message>(m).unwrap()
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let start = super::super::search::day_start(day).unwrap().0;
+        let picture = message(start + 5, serde_json::json!([{ "id": "3", "filename": "a.png", "url": "", "proxy_url": "", "size": 1 }]));
+        let words = message(start - 1, serde_json::json!([]));
+        let media = Scope { kinds: [true, false, false, false], ..Default::default() };
+        assert!(media.fits(&picture) && !media.fits(&words) && media.narrowed());
+        assert_eq!(media.has().collect::<Vec<_>>(), ["image", "video"]);
+        let links = Scope { kinds: [false, true, false, false], ..Default::default() };
+        assert!(links.fits(&words));
+        let that_day = Scope { days: Some((day, day)), ..Default::default() };
+        assert!(that_day.fits(&picture) && !that_day.fits(&words));
+        assert!(that_day.same_places(&media) && !Scope::default().narrowed());
     }
 
     #[test]

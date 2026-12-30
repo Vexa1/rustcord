@@ -121,7 +121,7 @@ pub struct Config {
     /// The pictures' size: the screen is scaled into it.
     pub width: u32,
     pub height: u32,
-    /// The most pictures a second.
+    /// Pictures a second: at least as many come as the screen changes, up to nearly twice.
     pub fps: u32,
     pub cursor: bool,
 }
@@ -167,9 +167,14 @@ impl Capture {
         if !allowed() {
             return Err(DENIED);
         }
-        // A little less than the time between two pictures, or one that comes a moment
-        // early is left out and the next is late.
-        let (rate, depth) = (cf::float(0.9 / f64::from(config.fps.max(1))), cf::int(6));
+        // The screen's own beat decides when pictures come: asked for exactly every 1/60 s,
+        // a 75 Hz screen gives 37 a second and a 144 Hz one 48, since each has to wait for
+        // the next beat. So up to nearly twice as many may come, never fewer; whoever
+        // takes them leaves out what is too many.
+        let rate = cf::float(0.55 / f64::from(config.fps.max(1)));
+        // The most there may be: those shown, encoded and waiting are all in use at once,
+        // and without a free one the capture skips a picture.
+        let depth = cf::int(8);
         let options = [
             (constant(c"kCGDisplayStreamMinimumFrameTime"), Some(rate.0)),
             (constant(c"kCGDisplayStreamQueueDepth"), Some(depth.0)),

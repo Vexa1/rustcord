@@ -112,6 +112,9 @@ pub enum UiAction {
     /// Play / pause the inline video at this URL (starting it if needed).
     VideoToggle(String),
     VideoSeek(String, f32),
+    /// The seek bar is being dragged over this part (0 to 1) of the video.
+    #[cfg(target_os = "macos")]
+    VideoScrub(f32),
     VideoMute,
     /// The video's volume slider moved (`done`: let go, so it's saved).
     VideoVolume { volume: f32, done: bool },
@@ -2492,6 +2495,12 @@ impl RustCord {
             UiAction::VideoSeek(url, f) => {
                 if let Some(p) = self.video_player.as_mut().filter(|p| p.url == url) {
                     p.seek(f);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::VideoScrub(f) => {
+                if let Some(p) = &mut self.video_player {
+                    p.scrub(f);
                 }
             }
             UiAction::VideoMute => {

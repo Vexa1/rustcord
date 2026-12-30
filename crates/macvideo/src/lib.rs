@@ -8,6 +8,7 @@
 // Calls into Apple's C and Objective-C frameworks: each block says what it relies on.
 #![allow(unsafe_code)]
 
+pub mod awake;
 mod cf;
 pub mod clip;
 pub mod decode;

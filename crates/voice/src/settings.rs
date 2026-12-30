@@ -4,10 +4,11 @@
 //! the device list and the settings page's mic test.
 //!
 //! The preferences are process-wide: a running call picks a change up within one audio
-//! worker turn (5 ms). Volumes and processing apply to the next 20 ms frame; a new
+//! worker turn (20 ms). Volumes and processing apply to the next 20 ms frame; a new
 //! microphone reopens only the microphone, a new speaker reopens both directions.
 use crate::Frame;
 use cpal::traits::{DeviceTrait, HostTrait};
+use std::collections::VecDeque;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -273,11 +274,75 @@ pub(crate) struct Processing {
     speech: Option<bool>,
     /// Frames left in which a key strike's ringing can't count as a voice.
     transient: u8,
+    /// The gain the last frame ended on.
+    raised: f32,
+    rest: Rest,
+    /// What the speakers played while the processing rested, newest last.
+    unheard: VecDeque<Frame>,
+    /// What came just before a voice ended the rest, for the send gate.
+    recalled: Vec<Frame>,
 }
+
+/// Frames the processing goes back over when something is heard after a rest: half a
+/// second, as long as the longest echo.
+const RECALL: usize = 25;
+/// The last of those go through noise suppression as well, to settle it.
+const SETTLE: usize = 10;
+
+/// Notices that the microphone picks up nothing but its steady background.
+///
+/// Most of a call is that for most people: somebody else is talking, or nobody. Cleaning
+/// up what the send gate then throws away took more processor time than all the rest of
+/// the call together. So after half a second of nothing the frames are only kept. As soon
+/// as one stands out from the background they are gone through after all, and the word it
+/// is the start of comes out as if there had been no rest.
+#[derive(Default)]
+struct Rest {
+    /// The background's level (dBFS), and that of its high part, where an "s" shows.
+    floor: Option<(f32, f32)>,
+    /// How many frames in a row were nothing but background.
+    steady: usize,
+    frames: VecDeque<Frame>,
+}
+impl Rest {
+    /// Whether `frame` can be left alone.
+    fn takes(&mut self, frame: &Frame) -> bool {
+        /// Quieter than any voice a microphone picks up.
+        const NOTHING: f32 = -78.0;
+        /// How far above the background a frame counts as more than that.
+        const MORE_DB: (f32, f32) = (4.0, 3.0);
+        /// The background is allowed to get louder, by 5 dB a second.
+        const RISE_DB: f32 = 0.1;
+        let mut last = 0.0;
+        let high: Frame = std::array::from_fn(|i| (frame[i] - std::mem::replace(&mut last, frame[i])) * f32::from(u8::from(i > 0)));
+        let level = (crate::activity::level_db(frame), crate::activity::level_db(&high));
+        let floor = self.floor.map_or(level, |floor| (level.0.min(floor.0 + RISE_DB), level.1.min(floor.1 + RISE_DB)));
+        self.floor = Some(floor);
+        let background = level.0 < NOTHING || (level.0 < floor.0 + MORE_DB.0 && level.1 < floor.1 + MORE_DB.1);
+        self.steady = if background { self.steady.saturating_add(1) } else { 0 };
+        if self.steady <= RECALL {
+            return false;
+        }
+        if self.frames.len() == RECALL {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(*frame);
+        true
+    }
+}
+
 impl Processing {
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
     pub fn played(&mut self, frame: &Frame) {
-        if ECHO_CANCELLATION.load(Ordering::Acquire) {
+        if !ECHO_CANCELLATION.load(Ordering::Acquire) {
+            return;
+        }
+        if self.rest.steady > RECALL {
+            if self.unheard.len() == RECALL {
+                self.unheard.pop_front();
+            }
+            self.unheard.push_back(*frame);
+        } else {
             self.echo.get_or_insert_default().played(frame);
         }
     }
@@ -288,12 +353,73 @@ impl Processing {
     /// Processes `frame` in place; returns the automatic gain it was raised by (dB), which
     /// the send gate discounts so the input sensitivity keeps meaning the microphone's level.
     pub fn apply(&mut self, frame: &mut Frame) -> f32 {
+        // (Without Voice Isolation the background is sent as it is, so there is no rest.)
+        let resting = self.rest.steady > RECALL;
+        if ISOLATION.load(Ordering::Acquire) {
+            if self.speech == Some(true) {
+                // (A note held for long is as steady as a fan.)
+                self.rest.steady = 0;
+            }
+            if self.rest.takes(frame) {
+                frame.fill(0.0);
+                self.speech = Some(false);
+                self.transient = 0;
+                return self.raised;
+            }
+        } else {
+            self.rest = Rest::default();
+        }
+        if resting {
+            self.catch_up();
+        }
+        self.clean(frame, true)
+    }
+
+    /// Goes through what came during a rest, before the frame that ended it.
+    fn catch_up(&mut self) {
+        let mut frames = std::mem::take(&mut self.rest.frames);
+        let mut unheard = std::mem::take(&mut self.unheard);
+        self.recalled.clear();
+        for left in (1..=frames.len()).rev() {
+            let Some(mut frame) = frames.pop_front() else { break };
+            // One played for each heard, in the order they came.
+            while unheard.len() > left {
+                if let (Some(played), Some(echo)) = (unheard.pop_front(), &mut self.echo) {
+                    echo.played(&played);
+                }
+            }
+            self.clean(&mut frame, left <= SETTLE);
+            if left <= crate::activity::KEPT {
+                self.recalled.push(frame);
+            }
+        }
+        for played in unheard.drain(..) {
+            if let Some(echo) = &mut self.echo {
+                echo.played(&played);
+            }
+        }
+        // (Both keep their memory for the next rest.)
+        self.unheard = unheard;
+        self.rest.frames = frames;
+    }
+
+    /// The frames before the last one given to [`Self::apply`], when that ended a rest:
+    /// what the send gate would have kept.
+    pub fn recalled(&mut self) -> Vec<Frame> {
+        std::mem::take(&mut self.recalled)
+    }
+
+    /// The stages themselves; `suppress`: noise suppression and gain too.
+    fn clean(&mut self, frame: &mut Frame, suppress: bool) -> f32 {
         // First, as in WebRTC: the gain control and denoiser would change the echo path the
         // canceller learns.
         if ECHO_CANCELLATION.load(Ordering::Acquire) {
             self.echo.get_or_insert_default().capture(frame);
         } else {
             self.echo = None;
+        }
+        if !suppress {
+            return self.raised;
         }
         // Before noise suppression, which handles soft speech badly.
         let raised = if GAIN_CONTROL.load(Ordering::Acquire) {
@@ -348,6 +474,7 @@ impl Processing {
             self.transient = 0;
         }
         scale(frame, input_gain());
+        self.raised = raised;
         raised
     }
 
@@ -708,6 +835,52 @@ mod tests {
     fn a_deep_voice_is_speech() {
         let frames = speech_frames(deep_voice);
         assert!(frames >= 100, "a voice in only {frames} of 150 frames");
+    }
+
+    /// What goes out of a quiet room in which somebody says something after three seconds,
+    /// and for how many frames the processing rested.
+    fn first_words(may_rest: bool) -> (Vec<f32>, usize) {
+        let mut processing = Processing::default();
+        let mut gate = crate::activity::InputGate::default();
+        let (mut seed, mut rested, mut sent) = (1u32, 0, Vec::new());
+        for n in 0..250 {
+            let mut frame: Frame = std::array::from_fn(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let room = seed as i32 as f32 / i32::MAX as f32 * 0.002;
+                if n < 150 { room } else { room + deep_voice((n - 150) * 960 + i) }
+            });
+            if !may_rest {
+                processing.rest = Rest::default();
+            }
+            processing.played(&[0.0; 960]);
+            processing.apply(&mut frame);
+            rested += usize::from(processing.rest.steady > RECALL);
+            let before = processing.recalled();
+            if !before.is_empty() {
+                gate.recall(&before);
+            }
+            if gate.apply(&mut frame, Some(-80), processing.isolation_speech()) {
+                for frame in gate.take_lead().iter().chain([&frame]) {
+                    sent.extend_from_slice(frame);
+                }
+            }
+        }
+        (sent, rested)
+    }
+
+    #[test]
+    fn the_first_word_after_a_rest_is_whole() {
+        let _serial = test_serial();
+        set_audio_settings(&AudioSettings { voice_isolation: true, echo_cancellation: true, automatic_gain_control: true, ..Default::default() });
+        let ((rested, frames), (awake, none)) = (first_words(true), first_words(false));
+        set_audio_settings(&AudioSettings::default());
+        assert!(frames > 100 && none == 0, "rested for {frames} of the 150 quiet frames");
+        assert_eq!(rested.len(), awake.len(), "as much is sent");
+        for (n, (rested, awake)) in rested.chunks(960 * 5).zip(awake.chunks(960 * 5)).enumerate() {
+            let energy = |samples: &[f32]| 10.0 * samples.iter().map(|s| s * s).sum::<f32>().max(1e-9).log10();
+            let (rested, awake) = (energy(rested), energy(awake));
+            assert!((rested - awake).abs() < 1.5, "{} ms in: {rested:.1} dB instead of {awake:.1}", n * 100);
+        }
     }
 
     /// Some sound cards add a constant offset. It is no sound, so it doesn't make a voice a thump.

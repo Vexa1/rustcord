@@ -24,7 +24,7 @@ pub(crate) fn level_db(frame: &[f32; 960]) -> f32 {
 
 /// Frames the gate keeps from before it opens. With Voice Isolation it opens on the first
 /// voiced frame, and a word's unvoiced start ("s", "f", a "t") can come up to 60 ms before it.
-const KEPT: usize = 3;
+pub(crate) const KEPT: usize = 3;
 
 /// Manual sensitivity with 3 dB hysteresis, 200 ms release and a 5 ms click-free ramp.
 ///
@@ -96,6 +96,14 @@ impl InputGate {
     pub fn take_lead(&mut self) -> &[[f32; 960]] {
         let lead = std::mem::take(&mut self.lead);
         &self.previous[KEPT - lead..]
+    }
+    /// What came just before the next frame, oldest first, when the frames given to
+    /// [`InputGate::apply`] meanwhile were blank (`settings.rs`, resting).
+    pub fn recall(&mut self, frames: &[[f32; 960]]) {
+        if self.remaining == 0 && self.gain == 0.0 {
+            let last = &frames[frames.len().saturating_sub(self.kept)..];
+            self.previous[KEPT - last.len()..].copy_from_slice(last);
+        }
     }
     /// Drop the kept frames, for when the audio after them is not continuous (muted, a reset).
     pub fn forget(&mut self) {

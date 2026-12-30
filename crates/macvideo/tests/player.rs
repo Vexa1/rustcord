@@ -48,6 +48,14 @@ fn main() {
         until("the end again", Box::new(|| !player.running()));
         println!("a second at double speed took {:?}", start.elapsed());
         assert!(start.elapsed() < Duration::from_millis(950), "{:?}", start.elapsed());
+        // A slider dragged along: each jump is over before the next, and shows a picture.
+        for at in [0.3, 1.6, 0.9] {
+            let start = Instant::now();
+            player.seek_near(at);
+            until("a jump", Box::new(|| !player.seeking()));
+            until("its picture", Box::new(|| player.picture().is_some_and(|(_, shown)| (shown - at).abs() < 1.1)));
+            println!("near {at}: {:?}", start.elapsed());
+        }
         drop(player);
         let missing = Player::open("/nonexistent.mp4").expect("opens later");
         until("a failure", Box::new(|| matches!(missing.state(), State::Failed(_))));

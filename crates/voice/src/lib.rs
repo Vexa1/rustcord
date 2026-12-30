@@ -42,6 +42,8 @@ mod audio;
 mod ogg_opus;
 mod ogg_writer;
 mod capture;
+#[cfg(test)]
+mod cost;
 mod crypto;
 mod echo;
 mod health;
@@ -398,6 +400,14 @@ impl VoiceHandle {
         });
         let failure = OnceLock::new();
         let audio = audio.map_err(|error| failure.set(error)).ok();
+        let worker = audio.as_ref().map(audio::Audio::waker);
+        let playback = move |frame| {
+            // A full playback queue drops this frame rather than stalling the clock.
+            let _ = playback.try_send(frame);
+            if let Some(worker) = &worker {
+                worker.unpark();
+            }
+        };
         let shared = Arc::new(Shared {
             controls: Mutex::new(audio.is_some().then_some(controls)),
             audio: Mutex::new(audio),

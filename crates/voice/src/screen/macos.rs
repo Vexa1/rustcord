@@ -5,8 +5,8 @@
 //! so neither RustCord's memory nor its processor time grows with the picture.
 use super::{
     AudioChunk, Change, EncodedFrame, KEYFRAME_SECONDS, MAX_ENCODED_BYTES, NativeSource, PREVIEW_WIDTH,
-    PreviewPacer, Settings, Shared, SourceId, camera, encode_due, encode_yuv, preview_size,
-    software_rate_change,
+    PreviewPacer, Settings, Shared, SourceId, affordable_size, camera, encode_due, encode_yuv, on_beat,
+    preview_size, software_rate_change,
 };
 use crate::{
     stats::{Counters, Engine},
@@ -28,8 +28,9 @@ const UNPLUGGED: &str = "That screen is no longer connected";
 const WINDOWS: &str = "Only whole screens can be shared on macOS";
 /// Newer macOS versions call their settings differently.
 const DENIED: &str = "RustCord may not record the screen: allow it in System Settings → Privacy & Security → Screen Recording, then start RustCord again";
-/// Pictures being encoded at once: one more than the one the hardware works on.
-const AT_ONCE: usize = 2;
+/// Pictures being encoded at once. An Intel Mac's video hardware hands each back two or
+/// three pictures later; with fewer under way it would have to leave some out.
+const AT_ONCE: usize = 4;
 /// A screen that stands still is sent this many times more, this far apart: the first
 /// picture after a change has to be coarse to be quick, these make its text sharp.
 const SHARPEN: u32 = 4;
@@ -314,6 +315,8 @@ pub(super) fn run(
     let mut next_frame = Instant::now();
     let mut publisher = Publisher::new(preview.clone());
     let mut preview_pacer = PreviewPacer::default();
+    // The size encoded at, as far as the bitrate goes.
+    let mut size = (settings.width, settings.height);
     // How often the picture on a still screen has been sent again.
     let mut sharpened = SHARPEN;
 
@@ -333,6 +336,7 @@ pub(super) fn run(
             // A new size or rate needs a new encoder, which starts with a key frame.
             audio_epoch.fetch_add(1, Ordering::AcqRel);
             preview.stats.set_size(settings.width as usize, settings.height as usize);
+            size = (settings.width, settings.height);
             encoding = None;
             latest = None;
             keyframe.store(true, Ordering::Release);
@@ -362,7 +366,9 @@ pub(super) fn run(
             }
             continue;
         };
-        if preview_pacer.due(fresh, now, preview_wanted) {
+        // (Shown as it is captured, in the graphics card's memory: as often as it is sent.)
+        let shown_every = Duration::from_secs_f64(0.9 / f64::from(settings.fps));
+        if preview_pacer.due(fresh, now, shown_every, preview_wanted) {
             let (width, height) = preview_size(settings.width as usize, settings.height as usize, PREVIEW_WIDTH);
             publisher.publish_surface(width, height, picture.clone())?;
         }
@@ -385,7 +391,12 @@ pub(super) fn run(
             }
             sharpened += 1;
         }
-        if !encode_due(settings, fresh, now, &mut next_frame) {
+        let due = if fresh && matches!(settings.source, SourceId::Display(_)) {
+            on_beat(settings.fps, now, &mut next_frame)
+        } else {
+            encode_due(settings, fresh, now, &mut next_frame)
+        };
+        if !due {
             continue;
         }
         // Drop before encoding while the transport or the encoder is behind, so no picture
@@ -396,6 +407,13 @@ pub(super) fn run(
             continue;
         }
         let target = bitrate.load(Ordering::Acquire).clamp(250_000, settings.bit_rate());
+        // VideoToolbox scales what it is given to the size it encodes at.
+        let affordable = affordable_size(settings, target, size.1);
+        if affordable != size && !matches!(encoding, Some(Encoder::OpenH264 { .. })) {
+            log::info!("stream: {} x {} from here on, for {} kbit/s", affordable.0, affordable.1, target / 1000);
+            size = affordable;
+            encoding = None;
+        }
         let encoder = match &mut encoding {
             Some(encoder) => {
                 if let Err(error) = encoder.set_bitrate(settings, target) {
@@ -403,7 +421,17 @@ pub(super) fn run(
                 }
                 encoder
             }
-            none => none.insert(Encoder::new(settings, target, &outlet)?),
+            none => {
+                let encoder = none.insert(Encoder::new(Settings { width: size.0, height: size.1, ..settings }, target, &outlet)?);
+                if matches!(encoder, Encoder::OpenH264 { .. }) {
+                    // (It takes only pictures of its own size.)
+                    size = (settings.width, settings.height);
+                    *encoder = Encoder::software(settings, target)?;
+                }
+                preview.stats.set_size(size.0 as usize, size.1 as usize);
+                keyframe.store(true, Ordering::Release);
+                encoder
+            }
         };
         preview.stats.set_engine(encoder.engine());
         let force = keyframe.swap(false, Ordering::AcqRel);

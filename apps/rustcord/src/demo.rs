@@ -1314,6 +1314,8 @@ fn demo_search(state: &DemoState, filters: &discord::http::SearchQuery) -> (u64,
         .iter()
         .filter_map(|v| Message::deserialize(v).ok())
         .filter(|m| filters.author_id.is_empty() || filters.author_id.contains(&m.author.id))
+        .filter(|m| filters.has.is_empty() || filters.has.iter().any(|what| crate::ui::universal::has(m, what)))
+        .filter(|m| filters.min_id.is_none_or(|id| m.id >= id) && filters.max_id.is_none_or(|id| m.id < id))
         .collect();
     // (Most Relevant: newest first, as nothing ranks the words here.)
     hits.sort_by_key(|m| std::cmp::Reverse(m.id));
