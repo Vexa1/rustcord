@@ -498,7 +498,7 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Discord's media viewer, with zoom: the wheel or a pinch zooms where the pointer is, dragging a box
   zooms to that part, and pictures can be turned and mirrored
 - Search Everywhere (Ctrl/⌘ + Shift + F, or the magnifier in the title bar): messages, channels, people
-  and servers at once, in the servers, channels (right-click a server) and DMs you pick;
+  and servers at once as you type, in the servers, channels (right-click a server) and DMs you pick;
   only media, links, files or audio, only from the days picked in a calendar, starting at the latest
   or the first message, page by page or by scrolling on
 - Search with Discord's Filters window, sort, history and DM search; keyboard navigation of

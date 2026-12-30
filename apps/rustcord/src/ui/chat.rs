@@ -3458,7 +3458,8 @@ impl RustCord {
                     if jump_here && jump.is_some_and(|(_, _, done)| !done) {
                         let h = heights.get(&m.id).copied().unwrap_or(60.0);
                         ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), origin + y), vec2(1.0, h)), Some(Align::Center));
-                        jumped = true;
+                        // (Its height isn't known until it is laid out below: then once more.)
+                        jumped = heights.contains_key(&m.id);
                     }
                     if let Some(&h) = heights.get(&m.id).filter(|_| !editing_this && !jump_here) {
                         if y + h < near.top() || y > near.bottom() {
@@ -3634,7 +3635,8 @@ impl RustCord {
                         }
                     }
                 }
-                if shift.abs() > 0.5 && !at_bottom && jump.is_none() && restoring.is_none() {
+                // (Once a jump is there, its message stays put as well.)
+                if shift.abs() > 0.5 && !at_bottom && jump.is_none_or(|j| j.2) && restoring.is_none() {
                     keep_place = shift;
                 }
                 if let Some(a) = new_anchor {

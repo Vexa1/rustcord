@@ -1973,6 +1973,12 @@ impl RustCord {
         }
         if let Some(channel) = self.landing_channel(Some(guild)) {
             self.hover_prefetch(channel);
+            // Its people too, the first time.
+            let none = self.store.list_id_for(channel).is_some_and(|key| !self.store.member_lists.contains_key(&key));
+            let asked = self.store.messages.get(&channel).is_some_and(|cm| cm.loading || !cm.from_cache);
+            if none && asked && !self.member_windows.contains_key(&self.store.member_list_channel(channel)) {
+                self.subscribe_members(channel);
+            }
         }
     }
 

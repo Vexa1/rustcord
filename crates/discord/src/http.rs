@@ -1352,6 +1352,10 @@ impl Http {
     }
 
     /// Open (or fetch) the DM channel with a user. Returns the channel object.
+    pub async fn channel(&self, id: Id) -> Result<Value> {
+        self.request(Method::GET, &format!("/channels/{id}"), None).await
+    }
+
     pub async fn open_dm(&self, user: Id) -> Result<Value> {
         self.request(Method::POST, "/users/@me/channels", Some(json!({ "recipients": [user] })))
             .await

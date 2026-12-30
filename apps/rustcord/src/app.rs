@@ -2182,6 +2182,12 @@ impl RustCord {
                     cm.error = Some(e.clone());
                     // The chat shows it with Retry at the top, as Discord's
                     // does; newer messages and jumps load out of sight of it.
+                    if let Some((c, msg, _)) = self.pending_jump.filter(|(c, _, _)| *c == channel) {
+                        // (To the copy from disk, if it's in there.)
+                        if self.store.messages.get(&c).is_some_and(|cm| cm.list.iter().any(|m| m.id == msg)) {
+                            self.jump_to_message(c, msg, 1);
+                        }
+                    }
                     if matches!(page, Page::After(_) | Page::Around(_)) {
                         self.toast(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &e)]), true);
                     }
@@ -2557,6 +2563,12 @@ impl RustCord {
                             }
                         }
                     }
+                }
+            }
+            Event::ChannelFound { channel, msg } => {
+                self.store.upsert_channel(&channel);
+                if let Some(id) = Id::from_value(&channel["id"]).filter(|id| self.store.channels.contains_key(id)) {
+                    self.jump_to(id, msg);
                 }
             }
             Event::TextPreview { url, result } => self.text_preview_finished(url, result),
@@ -4388,6 +4400,7 @@ impl RustCord {
             return;
         }
         let Some(guild) = self.store.channels.get(&channel).and_then(|c| c.guild_id) else { return };
+        self.store.stand_in_member_list(channel);
         let windows = *self.member_windows.entry(channel).or_insert(1);
         self.backend.send(Command::SubscribeMembers { guild, channel, windows });
     }
@@ -4504,9 +4517,13 @@ impl RustCord {
     /// it (`attempt` 1 once that's been asked for), which replaces the list
     /// when it's far back (see `ChannelMessages::newer`).
     pub fn jump_to_message(&mut self, channel: Id, msg: Id, attempt: u8) {
-        let Some(cm) = self.store.messages.get(&channel) else { return };
-        if cm.list.iter().any(|m| m.id == msg) {
+        let cm = self.store.messages.entry(channel).or_default();
+        // The copy from disk is about to be replaced, and the message may not be in
+        // what comes: not shown there first.
+        let passing = cm.from_cache && attempt == 0;
+        if !passing && cm.list.iter().any(|m| m.id == msg) {
             self.pending_jump = None;
+            self.ctx.data_mut(|d| d.remove::<f64>(egui::Id::new(("sent_to_bottom", channel.0))));
             self.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("jump_to", channel.0)), (msg, 0.0f64, false)));
             self.ctx.request_repaint();
             return;

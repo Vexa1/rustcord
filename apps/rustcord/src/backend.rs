@@ -95,6 +95,8 @@ pub enum Command {
     /// Subscribe to a server's member list for a channel (op 37), first
     /// `windows` × 100 rows.
     SubscribeMembers { guild: Id, channel: Id, windows: usize },
+    /// A channel RustCord doesn't have (an archived thread, a closed DM), to go to `msg` in it.
+    FetchChannel { channel: Id, msg: Id },
     /// Ask for a server's events as they happen without opening it (the
     /// server of the call you're in): see `guild_subscription`.
     SubscribeGuild(Id),
@@ -368,6 +370,8 @@ pub enum Event {
     Profile { user: Id, guild: Option<Id>, result: Result<UserProfile, String> },
     /// A DM channel object to switch to.
     DmOpened(serde_json::Value),
+    /// The channel a jump to `msg` waited for.
+    ChannelFound { channel: serde_json::Value, msg: Id },
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
     /// Discord's list of detectable games was saved (how many games it has here).
     DetectablesSaved(Result<usize, String>),
@@ -1251,6 +1255,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows)));
                 }
+            }
+            Command::FetchChannel { channel, msg } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    match http.channel(channel).await {
+                        Ok(v) => em.emit(Event::ChannelFound { channel: v, msg }),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &format!("{e:#}"))]))),
+                    }
+                });
             }
             Command::SubscribeGuild(guild) => {
                 if let Some(g) = &gateway {

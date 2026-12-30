@@ -1620,6 +1620,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 let text = if url.ends_with(".md") { DEMO_NOTES } else { DEMO_SOURCE };
                 em.emit(Event::TextPreview { url, result: Ok((crate::ui::text_preview::decode(text.as_bytes(), false), 0)) });
             }
+            Command::FetchChannel { .. } => {}
             Command::SubscribeMembers { guild, .. } => {
                 dispatch(&em, "GUILD_MEMBER_LIST_UPDATE", if blank() { blank_member_list(guild.0) } else { member_list(guild.0) });
             }

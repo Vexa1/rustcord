@@ -3,7 +3,8 @@
 //! Messages, picks channels or DMs there) and whose messages.
 //!
 //! Names and the messages already in memory are found as you type, without
-//! asking Discord anything. Enter asks Discord's own message search: once
+//! asking Discord anything. Once the typing rests ([`REST`]), or at Enter,
+//! Discord's own message search is asked: once
 //! for each place, two at a time and never more than [`MOST_PLACES`], each
 //! place's results showing as they come. Further pages are asked for when
 //! the list is scrolled to them, or one is picked at the bottom.
@@ -33,6 +34,11 @@ const MOST_NAMES: usize = 6;
 /// Messages in memory shown before Discord is asked.
 const MOST_LOCAL: usize = 100;
 const LEFT: f32 = 236.0;
+/// Discord is asked this long (seconds) after the last letter: a word typed
+/// through is one search, not one for each letter.
+const REST: f64 = 0.3;
+/// One letter finds everything: Discord is only asked for it at Enter.
+const LEAST: usize = 2;
 /// A row's height: a name's, and a message's.
 const NAME_ROW: f32 = 40.0;
 const HIT_ROW: f32 = 58.0;
@@ -157,6 +163,8 @@ struct Hit {
     marked: Option<Range<usize>>,
     /// Its picture, made small.
     thumb: Option<String>,
+    /// All it says, for finding more of it as the typing goes on.
+    all: String,
     /// From memory: Discord didn't name it (yet).
     local: bool,
 }
@@ -207,6 +215,8 @@ pub struct Universal {
     runs: u64,
     /// Enter came along with the last letters: it counts once they are looked for.
     entered: bool,
+    /// When Discord is to be asked.
+    due: Option<f64>,
     /// The page scrolled to (from 1).
     page: u32,
 }
@@ -257,6 +267,19 @@ fn snippet(text: &str, q: &str) -> (String, Option<Range<usize>>) {
     (out.clone(), (marked.end <= out.len()).then_some(marked))
 }
 
+/// Adds to `hits` those of `before` that `q` is in as well.
+fn keep_found(hits: &mut Vec<Hit>, before: Vec<Hit>, q: &str, first: bool) {
+    let there: std::collections::HashSet<Id> = hits.iter().map(|h| h.msg).collect();
+    hits.extend(before.into_iter().filter(|h| !there.contains(&h.msg) && find(&h.all, q).is_some()).map(|h| {
+        let (text, marked) = snippet(&h.all, q);
+        Hit { text, marked, local: true, ..h }
+    }));
+    hits.sort_unstable_by_key(|h| h.msg);
+    if !first {
+        hits.reverse();
+    }
+}
+
 /// Where `q` (lower case) is in `text`, whatever its case, in bytes of `text`.
 fn find(text: &str, q: &str) -> Option<Range<usize>> {
     let first = q.chars().next()?;
@@ -293,7 +316,8 @@ impl RustCord {
 
     fn hit(&self, m: &Message, q: &str) -> Hit {
         let guild = self.place_of(m.channel_id);
-        let (text, marked) = snippet(&unmarked(&self.named_mentions(m, &m.content)), q);
+        let all = unmarked(&self.named_mentions(m, &m.content));
+        let (text, marked) = snippet(&all, q);
         let channel = self.store.channels.get(&m.channel_id);
         let place = match guild.and_then(|g| self.store.guilds.get(&g)) {
             Some(g) => format!("#{} · {}", self.store.channel_name(m.channel_id), g.guild.name),
@@ -309,6 +333,7 @@ impl RustCord {
             text: if text.is_empty() { tr("Attachment").to_string() } else { text },
             marked,
             thumb: super::forum::thumbnail(m, 88, self.sensitive_mask(m), self.store.age.scan_version).filter(|(_, scan)| *scan == crate::sensitive::Scan::Clear).map(|(url, _)| url),
+            all,
             local: true,
         }
     }
@@ -415,6 +440,7 @@ impl RustCord {
     /// Ask from page `start` (0: the first) on. (Another only with one place.)
     fn universal_start(&self, u: &mut Universal, places: Vec<Place>, left_out: usize, start: u32) {
         u.runs += 1;
+        u.due = None;
         if start > 0 {
             u.hits.clear();
         }
@@ -523,17 +549,27 @@ impl RustCord {
         // Found again when the text or the places change, not each frame.
         let q = u.query.trim().to_lowercase();
         if !u.asked.as_ref().is_some_and(|(asked, scope)| *asked == q && *scope == u.scope) {
-            // Another filter or order for a search Discord has answered: asked again.
-            let again = u.run.is_some() && u.asked.as_ref().is_some_and(|(asked, scope)| *asked == q && scope.same_places(&u.scope)) && (!q.is_empty() || u.scope.narrowed());
+            // What Discord found for the shorter word and still fits stays meanwhile.
+            let longer = u.asked.as_ref().is_some_and(|(asked, scope)| *scope == u.scope && !asked.is_empty() && q.starts_with(asked.as_str()));
+            let before = if longer { std::mem::take(&mut u.hits) } else { Vec::new() };
+            // (Another filter or order is one click: no waiting for the next.)
+            let rest = if u.asked.as_ref().is_some_and(|(asked, scope)| *asked == q && scope.same_places(&u.scope)) { 0.0 } else { REST };
+            u.due = (q.chars().count() >= LEAST || (q.is_empty() && u.scope.narrowed())).then(|| ctx.input(|i| i.time) + rest);
             if u.asked.as_ref().is_none_or(|(_, scope)| *scope != u.scope) {
                 u.index = None;
             }
             (u.sel, u.run) = (0, None);
             self.universal_local(&mut u, &q);
-            if again {
-                self.universal_run(&mut u);
-            }
+            keep_found(&mut u.hits, before, &q, u.scope.first);
             u.asked = Some((q.clone(), u.scope.clone()));
+        }
+        if let Some(due) = u.due {
+            let left = due - ctx.input(|i| i.time);
+            if left <= 0.0 {
+                self.universal_run(&mut u);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+            }
         }
 
         let size = vec2((screen.width() - 48.0).clamp(420.0, 900.0), (screen.height() - 96.0).clamp(260.0, 620.0));
@@ -648,11 +684,10 @@ impl RustCord {
         ui.add_space(6.0);
 
         let can_ask = !q.is_empty() || u.scope.narrowed();
-        // The rows the arrow keys go through: ask Discord, names, messages.
+        // The rows the arrow keys go through: names, messages.
         let ready = u.run.as_ref().map_or(u.hits.len(), |run| run.pages.ready(&u.hits, |h| h.msg));
         let names = u.names.len();
-        let ask = usize::from(can_ask && u.run.is_none());
-        let rows = ask + names + ready;
+        let rows = names + ready;
         let (up, down, enter) = match typed.has_focus() || typed.lost_focus() {
             false => (false, false, false),
             true => ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter))),
@@ -671,7 +706,12 @@ impl RustCord {
         }
         u.sel = u.sel.min(rows.saturating_sub(1));
         let (sel, moved) = (u.sel, up || down);
-        let mut chosen = enter.then_some(sel).filter(|_| rows > 0);
+        // Enter before Discord was asked: now. After that: what is picked.
+        let asks = enter && can_ask && u.run.is_none();
+        let mut chosen = enter.then_some(sel).filter(|_| rows > 0 && !asks);
+        if asks {
+            self.universal_run(u);
+        }
 
         if !can_ask {
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -684,8 +724,8 @@ impl RustCord {
         // The first or latest there is, not just the first found so far.
         let mut badge = None;
         let mut pages = (1, false);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         if let Some(run) = &mut u.run {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
             let mut status = if run.pages.begun() { trf("{count} results", &[("count", &run.pages.total())]) } else { tr("Searching…").to_string() };
             if run.left_out > 0 {
                 status += " · ";
@@ -700,9 +740,12 @@ impl RustCord {
             goto = run.goto.take_if(|row| *row < ready || !run.pages.busy()).filter(|_| ready > 0);
             badge = (run.pages.start == 0 && run.pages.complete()).then(|| if u.scope.first { tr("First") } else { tr("Latest") });
             pages = run.pages.count(ready);
+        } else {
+            let status = if u.due.is_some() { tr("Searching…") } else { tr("Press Enter to search all messages") };
+            line(ui, pos2(r.left() + 6.0, r.center().y), status, FontId::proportional(12.5), t.text_muted, r.width() - 12.0);
         }
         let paged = pages.0 > 1;
-        let head = (ask + names) as f32 * NAME_ROW;
+        let head = names as f32 * NAME_ROW;
         let mut area = super::scroll::vertical().id_salt("universal_rows").auto_shrink([false, false]);
         if paged {
             area = area.max_height((ui.available_height() - 44.0).max(HIT_ROW));
@@ -726,20 +769,8 @@ impl RustCord {
                 }
                 shown.then_some(r)
             };
-            if ask == 1 {
-                if let Some(r) = row(ui, 0, NAME_ROW) {
-                    let label = match u.query.trim() {
-                        "" if u.scope.people.is_empty() => tr("Search all messages").to_string(),
-                        "" => trf("Search all messages from {name}", &[("name", &self.names_of(&u.scope.people))]),
-                        q => trf("Search all messages for “{query}”", &[("query", &q)]),
-                    };
-                    ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, icon::SEARCH, icon_font(16.0), t.accent);
-                    line(ui, pos2(r.left() + 40.0, r.center().y), &label, medium(15.0), t.header_primary, r.width() - 110.0);
-                    ui.painter().text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, tr("Enter"), FontId::proportional(12.0), t.text_muted);
-                }
-            }
             for (i, name) in u.names.iter().enumerate() {
-                let Some(r) = row(ui, ask + i, NAME_ROW) else { continue };
+                let Some(r) = row(ui, i, NAME_ROW) else { continue };
                 let av = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(24.0, 24.0));
                 match (&name.avatar, name.glyph, name.to) {
                     (None, "", Found::Channel(_)) => super::paint_hashtag(ui.painter(), av.shrink(3.0), t.text_muted),
@@ -750,7 +781,7 @@ impl RustCord {
                 line_right(ui, pos2(r.right() - 12.0, r.center().y), &name.sub, FontId::proportional(12.0), t.text_muted, r.width() * 0.3);
             }
             for (i, hit) in u.hits[..ready].iter().enumerate() {
-                let Some(mut r) = row(ui, ask + names + i, HIT_ROW) else { continue };
+                let Some(mut r) = row(ui, names + i, HIT_ROW) else { continue };
                 if let Some(url) = &hit.thumb {
                     let picture = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(44.0, 44.0));
                     ui.painter().rect_filled(picture, 6.0, crate::style::overlay(0.12));
@@ -801,11 +832,9 @@ impl RustCord {
             }
         }
         let Some(at) = chosen else { return };
-        if at < ask {
-            self.universal_run(u);
-        } else if at < ask + names {
-            *go = Some(u.names[at - ask].to);
-        } else if let Some(hit) = u.hits.get(at - ask - names) {
+        if at < names {
+            *go = Some(u.names[at].to);
+        } else if let Some(hit) = u.hits.get(at - names) {
             *jump = Some((hit.channel, hit.msg));
         }
     }
@@ -1102,6 +1131,16 @@ mod tests {
         scope.toggle_within(server, channel);
         scope.toggle(server);
         assert!(scope == Scope::default());
+    }
+
+    #[test]
+    fn typing_on_keeps_what_still_fits() {
+        let hit = |id: u64, all: &str| Hit { channel: Id(1), msg: Id(id), who: String::new(), avatar: String::new(), place: String::new(), time: "".into(), text: all.into(), marked: None, thumb: None, all: all.into(), local: false };
+        let mut hits = vec![hit(9, "hello there")];
+        keep_found(&mut hits, vec![hit(10, "say hello"), hit(9, "hello there"), hit(8, "help")], "hello", false);
+        assert_eq!(hits.iter().map(|h| h.msg.0).collect::<Vec<_>>(), [10, 9]);
+        assert_eq!(hits[0].marked, Some(4..9));
+        assert!(hits[0].local, "until Discord names it again");
     }
 
     #[test]
