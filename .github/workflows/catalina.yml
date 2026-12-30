@@ -7,16 +7,17 @@ on:
     branches: [catalina-build]
   workflow_dispatch:
     inputs:
-      intel:
-        description: "Use an Intel Mac (GitHub often has none free)"
-        type: boolean
-        default: false
+      mac:
+        description: "The Mac that builds (GitHub often has none free of one kind)"
+        type: choice
+        options: [macos-15, macos-15-intel, macos-14, macos-26, macos-26-intel]
+        default: macos-15
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.mac }}
   cancel-in-progress: true
 
 env:
@@ -27,7 +28,7 @@ env:
 jobs:
   dmg:
     # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
-    runs-on: ${{ inputs.intel && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.mac || 'macos-15' }}
     env:
       # Full optimisation. Ivy Bridge is the oldest CPU in any Mac that runs Catalina.
       CARGO_PROFILE_RELEASE_LTO: fat
@@ -76,7 +77,7 @@ jobs:
   # The Mac's video hardware, the drawing code and the app, on a real Mac.
   test:
     # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
-    runs-on: ${{ inputs.intel && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.mac || 'macos-15' }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
