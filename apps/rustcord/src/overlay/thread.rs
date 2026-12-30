@@ -142,8 +142,13 @@ struct Gui {
 }
 
 impl Gui {
-    fn new() -> Self {
+    /// `memory`: what an earlier one remembered. (The fonts come after it: egui keeps those
+    /// it is about to load in there too.)
+    fn new(memory: Option<egui::Memory>) -> Self {
         let ctx = egui::Context::default();
+        if let Some(memory) = memory {
+            ctx.memory_mut(|m| *m = memory);
+        }
         crate::style::install_fonts(&ctx);
         ctx.style_mut(|s| {
             s.visuals = egui::Visuals::dark();
@@ -345,10 +350,10 @@ impl<P: Platform> Core<P> {
             return;
         };
         if self.gui.is_none() {
-            let mut gui = Gui::new();
-            if let Some((memory, state, start)) = self.rested.take() {
-                gui.ctx.memory_mut(|m| *m = memory);
-                (gui.state, gui.start) = (state, start);
+            let (memory, rest) = self.rested.take().map(|(memory, state, start)| (memory, (state, start))).unzip();
+            let mut gui = Gui::new(memory);
+            if let Some(rest) = rest {
+                (gui.state, gui.start) = rest;
             }
             for (key, image) in &self.pictures {
                 gui.add_image(*key, image);
