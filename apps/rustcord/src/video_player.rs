@@ -1,6 +1,7 @@
 //! Discord's inline video player, natively: video attachments and embeds that
 //! carry a real video file (`embed.video.proxy_url`). The platform decoder
-//! (Windows' Media Foundation; on Linux, GStreamer) reads the video straight
+//! (Windows' Media Foundation; on Linux, GStreamer; on a Mac, AVFoundation,
+//! which plays the sound itself) reads the video straight
 //! from its address (streaming it, with range requests for seeking), so
 //! playback starts without waiting for a download and the file is never held
 //! in RustCord's memory. The picture is
@@ -12,14 +13,18 @@
 //! One video plays at a time, like Discord.
 
 use crate::audio::AudioPlayer;
-use eframe::egui::{self, ColorImage};
+use crate::live::Live;
+use eframe::egui::epaint::VideoImage;
+use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Largest frame kept (bigger videos are scaled down while decoding).
+#[cfg(any(windows, target_os = "linux"))]
 const MAX_W: usize = 1280;
+#[cfg(any(windows, target_os = "linux"))]
 const MAX_H: usize = 720;
 /// Decoded sound waiting to be played: this many blocks at most (~0.5 s).
 const AUDIO_QUEUE: usize = 24;
@@ -36,8 +41,9 @@ type Block = (u64, f64, Vec<f32>);
 
 #[derive(Default)]
 struct Shared {
-    /// Newest frame not yet shown.
-    frame: Option<ColorImage>,
+    /// The newest frame and its number.
+    frame: Option<(u64, VideoImage)>,
+    frames: u64,
     position: f64,
     duration: Option<f64>,
     loading: bool,
@@ -67,6 +73,9 @@ struct Ctl {
     /// position (seconds). The sound keeps itself in step with it. `None`
     /// while the picture isn't running (loading, paused, seeking, finished).
     clock: Mutex<Option<(Instant, f64)>>,
+    /// What the sound plays at (an `f32`'s bits): macOS plays it itself.
+    #[cfg(target_os = "macos")]
+    volume: std::sync::atomic::AtomicU32,
     /// Bumped (and the waiting threads woken) whenever stop, pause or a
     /// seek changes: a paused or finished video's threads sleep on it
     /// instead of checking back every 10–30 ms.
@@ -124,6 +133,7 @@ pub struct VideoPlayer {
     shared: Arc<Mutex<Shared>>,
     ctl: Arc<Ctl>,
     pub texture: Option<egui::TextureHandle>,
+    live: Live,
     sink: Option<rodio::Player>,
     audio_started: bool,
     pub muted: bool,
@@ -149,8 +159,27 @@ impl Drop for VideoPlayer {
     }
 }
 
-fn fit(frame: &crate::video::FrameRows) -> ColorImage {
-    crate::video::fit_within(frame, MAX_W, MAX_H)
+/// A new frame, for `secs` into the video: onto the screen.
+fn show(shared: &Mutex<Shared>, ctx: &egui::Context, live: &Live, image: VideoImage, secs: f64) {
+    let Ok(mut s) = shared.lock() else { return };
+    // (Around the picture: the spinner, the play button.)
+    let around = s.loading || !s.started;
+    s.loading = false;
+    s.started = true;
+    s.position = secs;
+    s.frames += 1;
+    let seq = s.frames;
+    s.frame = Some((seq, image.clone()));
+    drop(s);
+    live.arrived(ctx, Some(image), seq);
+    if around {
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn fit(frame: &crate::video::FrameRows) -> VideoImage {
+    crate::video::fit_video(frame, MAX_W, MAX_H)
 }
 
 /// A frame this late (seconds) isn't shown any more: the next one is nearer
@@ -429,9 +458,10 @@ impl VideoPlayer {
             *ctl.seek.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
             *ctl.audio_seek.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, 1));
         }
-        let (sh, c, ctx2, u) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone());
+        let live = Live::default();
+        let (sh, c, ctx2, u, l) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone(), live.clone());
         let _ = std::thread::Builder::new().name("rustcord-video".into()).spawn(move || {
-            if let Err(e) = run(&u, local, &sh, &c, &ctx2) {
+            if let Err(e) = run(&u, local, &sh, &c, &ctx2, &l) {
                 if let Ok(mut s) = sh.lock() {
                     s.error = Some(e);
                     s.loading = false;
@@ -439,7 +469,9 @@ impl VideoPlayer {
                 ctx2.request_repaint();
             }
         });
-        Self { url, shared, ctl, texture: None, sink: None, audio_started: false, muted, volume: volume.clamp(0.0, 1.0), fullscreen: false, ctx: ctx.clone(), idle_since: None, suspended: None }
+        let player = Self { url, shared, ctl, texture: None, live, sink: None, audio_started: false, muted, volume: volume.clamp(0.0, 1.0), fullscreen: false, ctx: ctx.clone(), idle_since: None, suspended: None };
+        player.apply_volume();
+        player
     }
 
     /// Whether it is suspended (nothing running, see [`Self::suspend`]).
@@ -514,11 +546,8 @@ impl VideoPlayer {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame.take(), s.audio.take(), s.started, s.finished)
         };
-        if let Some(img) = frame {
-            match &mut self.texture {
-                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => self.texture = Some(ctx.load_texture("rustcord-video", img, egui::TextureOptions::LINEAR)),
-            }
+        if let Some((seq, image)) = frame {
+            self.live.upload(ctx, &mut self.texture, "rustcord-video", Some(image), seq);
         }
         if let Some((channels, rate, rx)) = sound {
             if let (Some(channels), Some(rate)) = (std::num::NonZero::new(channels), std::num::NonZero::new(rate)) {
@@ -627,24 +656,28 @@ impl VideoPlayer {
         }
     }
 
+    fn apply_volume(&self) {
+        if let Some(s) = &self.sink {
+            s.set_volume(self.gain());
+        }
+        #[cfg(target_os = "macos")]
+        self.ctl.volume.store(self.gain().to_bits(), Ordering::Relaxed);
+    }
+
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
         // Unmuting a slider pulled all the way down brings the sound back.
         if !self.muted && self.volume <= 0.0 {
             self.volume = 1.0;
         }
-        if let Some(s) = &self.sink {
-            s.set_volume(self.gain());
-        }
+        self.apply_volume();
     }
 
     /// The volume slider: at the bottom it mutes, anywhere above unmutes.
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         self.muted = self.volume <= 0.0;
-        if let Some(s) = &self.sink {
-            s.set_volume(self.gain());
-        }
+        self.apply_volume();
     }
 }
 
@@ -721,7 +754,12 @@ fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, DownloadErro
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context, live: &Live) -> Result<(), String> {
+    // (Nothing in macOS reads these: don't download one to find out.)
+    #[cfg(target_os = "macos")]
+    if let kind @ ("webm" | "mkv" | "avi") = video_extension(url) {
+        return Err(crate::i18n::trf("Couldn't play the video: {e}", &[("e", &format!("macOS can't read .{kind} files"))]));
+    }
     // Stream it; if Windows can't open the address itself, fall back to a
     // downloaded copy on disk (or the one already downloaded before a suspend).
     let mut source = local.unwrap_or_else(|| url.to_string());
@@ -729,9 +767,9 @@ fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<
     loop {
         if !audio_running {
             audio_running = true;
-            spawn_audio(source.clone(), shared.clone(), ctl.clone());
+            spawn_audio(source.clone(), shared.clone(), ctl.clone(), ctx.clone());
         }
-        match play_once(&source, shared, ctl, ctx) {
+        match play_once(&source, shared, ctl, ctx, live) {
             Ok(()) => {}
             Err(e) => {
                 let never_started = shared.lock().map(|s| !s.started).unwrap_or(false);
@@ -774,7 +812,7 @@ fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<
 /// The sound thread: decodes blocks into a small queue the audio output
 /// drains; a full queue (paused, or simply ahead) makes it wait.
 #[cfg(any(windows, target_os = "linux"))]
-fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
+fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>, ctx: egui::Context) {
     let _ = std::thread::Builder::new().name("rustcord-video-audio".into()).spawn(move || {
         let (tx, rx) = sync_channel::<Block>(AUDIO_QUEUE);
         let mut rx = Some(rx);
@@ -788,6 +826,8 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
         let mut on_format = |channels: u16, rate: u32| {
             if let (Some(rx), Ok(mut s)) = (rx.take(), shared.lock()) {
                 s.audio = Some((channels, rate, rx));
+                drop(s);
+                ctx.request_repaint();
             }
         };
         let send = |tx: &SyncSender<Block>, mut block: Block| -> bool {
@@ -829,11 +869,11 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
+fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>, _: egui::Context) {}
 
 /// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(any(windows, target_os = "linux"))]
-fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context, live: &Live) -> Result<(), String> {
     use std::cell::Cell;
     let pace = Pace::default();
     // The sound restarts at the next frame shown (after a seek or a stall).
@@ -863,25 +903,25 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     // Only frames that will be shown are converted and scaled (most of the
     // work on a big frame); the others come out empty.
     let scale = |frame: &crate::video::FrameRows| match pace.arrived(frame.at as f64 / 10_000_000.0, Instant::now()) {
-        Arrival::Show => fit(frame),
+        Arrival::Show => Some(fit(frame)),
         Arrival::Stalled => {
             // Frames had stopped coming (a slow download): the sound goes
             // back to where the picture was left.
             ctl.set_clock(None);
             ctl.audio_gen.fetch_add(1, Ordering::Relaxed);
             sync_audio.set(true);
-            fit(frame)
+            Some(fit(frame))
         }
-        Arrival::Skip => ColorImage::default(),
+        Arrival::Skip => None,
     };
-    let mut on_frame = |ts: i64, img: ColorImage| {
+    let mut on_frame = |ts: i64, img: Option<VideoImage>| {
         if stopped() {
             return false;
         }
-        if img.pixels.is_empty() {
+        let Some(img) = img else {
             pace.done(Instant::now());
             return true;
-        }
+        };
         let secs = ts as f64 / 10_000_000.0;
         if sync_audio.replace(false) {
             if let Ok(mut a) = ctl.audio_seek.lock() {
@@ -905,13 +945,7 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
         if let Ok(mut c) = ctl.clock.lock() {
             *c = (!ctl.paused.load(Ordering::Relaxed)).then_some((t0, s0));
         }
-        if let Ok(mut s) = shared.lock() {
-            s.loading = false;
-            s.started = true;
-            s.frame = Some(img);
-            s.position = secs;
-        }
-        ctx.request_repaint();
+        show(shared, ctx, live, img, secs);
         pace.shown(secs, Instant::now());
         // Paused: hold this frame.
         if ctl.paused.load(Ordering::Relaxed) {
@@ -923,8 +957,100 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     crate::video::mp4_frames_ctl(crate::video::MediaSrc::Url(source), &scale, &mut seek, &mut on_duration, &mut on_frame)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn play_once(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
+/// macOS plays the video, sound and all, and keeps the two in step; its pictures stay in the
+/// graphics card's memory. Here they are only fetched as their time comes.
+#[cfg(target_os = "macos")]
+fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context, live: &Live) -> Result<(), String> {
+    use eframe::egui::epaint::VideoPixels;
+    use macvideo::player::{Player, State};
+    let stopped = || ctl.stop.load(Ordering::Relaxed);
+    let seek_pending = || ctl.seek.lock().map(|s| s.is_some()).unwrap_or(false);
+    let player = Player::open(source).ok_or("macOS couldn't open it")?;
+    let duration = loop {
+        if stopped() {
+            return Ok(());
+        }
+        match player.state() {
+            State::Ready => break player.duration(),
+            State::Failed(e) => return Err(e),
+            State::Loading => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    if let Ok(mut s) = shared.lock() {
+        s.duration = duration;
+    }
+    // Whether the picture for where the video stands has come.
+    let mut settled = false;
+    let (mut playing, mut ran, mut volume) = (false, false, None);
+    let mut last: Option<f64> = None;
+    let mut nap = Duration::from_millis(8);
+    let mut waiting_since: Option<Instant> = None;
+    while !stopped() {
+        if let Some(to) = ctl.seek.lock().ok().and_then(|mut s| s.take()) {
+            player.seek(to);
+            (settled, ran, last) = (false, false, None);
+        }
+        let wanted = ctl.volume.load(Ordering::Relaxed);
+        if volume.replace(wanted) != Some(wanted) {
+            player.set_volume(f32::from_bits(wanted));
+        }
+        let play = !ctl.paused.load(Ordering::Relaxed);
+        if play != playing {
+            playing = play;
+            ran = false;
+            if play {
+                player.play();
+            } else {
+                player.pause();
+            }
+        }
+        if let Some((picture, at)) = player.picture() {
+            settled = true;
+            let image = VideoImage { size: [picture.width(), picture.height()], pixels: VideoPixels::Surface(picture), mirrored: false };
+            show(shared, ctx, live, image, at);
+            // Look twice for each picture: 60 a second need it every 8 ms, 24 every 16.
+            if let Some(gap) = last.map(|last| at - last).filter(|gap| *gap > 0.0) {
+                nap = Duration::from_secs_f64((gap / 2.0).clamp(0.004, 0.016));
+            }
+            last = Some(at);
+        }
+        if let State::Failed(e) = player.state() {
+            return Err(e);
+        }
+        let running = player.running();
+        ran |= running;
+        if playing && ran && !running {
+            return Ok(());
+        }
+        // The spinner, when the download can't keep up (or a file has sound only and gets going).
+        let waiting = playing && player.waiting();
+        if !waiting {
+            waiting_since = None;
+        }
+        let slow = waiting && waiting_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300);
+        let sound_only = !waiting && running && last.is_none() && player.position() > 0.3;
+        if slow || sound_only {
+            if let Ok(mut s) = shared.lock() {
+                let loading = slow;
+                if sound_only {
+                    s.position = player.position();
+                }
+                if std::mem::replace(&mut s.loading, loading) != loading {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if !playing && settled {
+            ctl.wait_while(|| ctl.paused.load(Ordering::Relaxed) && !stopped() && !seek_pending());
+        } else {
+            std::thread::sleep(nap);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn play_once(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context, _: &Live) -> Result<(), String> {
     Err(crate::i18n::tr("Videos play on Windows only for now.").into())
 }
 

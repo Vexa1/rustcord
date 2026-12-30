@@ -2069,6 +2069,7 @@ dependencies = [
  "egui",
  "glow 0.14.2",
  "log",
+ "macvideo",
  "memoffset",
  "wasm-bindgen",
  "web-sys",
@@ -2222,6 +2223,7 @@ dependencies = [
  "emath",
  "epaint_default_fonts",
  "log",
+ "macvideo",
  "nohash-hasher",
  "parking_lot",
  "rustybuzz",
@@ -4160,6 +4162,18 @@ name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
+
+[[package]]
+name = "macvideo"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
+ "openh264",
+]
 
 [[package]]
 name = "malloc_buf"
@@ -6188,6 +6202,7 @@ dependencies = [
  "libmimalloc-sys",
  "log",
  "lz4_flex",
+ "macvideo",
  "memmap2",
  "mimalloc",
  "nowplaying",
@@ -8138,6 +8153,7 @@ dependencies = [
  "libloading",
  "libpulse-sys",
  "log",
+ "macvideo",
  "nnnoiseless",
  "objc2 0.6.5",
  "objc2-av-foundation",

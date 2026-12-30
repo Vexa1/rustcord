@@ -13,6 +13,7 @@ use crate::backend::Command;
 use crate::ui::button::{Button, Look, Size};
 use crate::style::{bold_font, icon_font, overlay, POPOUT_SHADOW, Theme};
 use discord::model::Id;
+use eframe::egui::epaint::{VideoImage, VideoPixels};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Order, Rect, RichText, Rounding, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -31,8 +32,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 /// and decoder, so RustCord keeps it to a few).
 pub const MAX_WATCHING: usize = 4;
 /// The Go Live window lists windows (Applications) itself. On Linux the desktop's own picker
-/// chooses the window, so the window shows screens and that picker only.
-const LISTS_WINDOWS: bool = !cfg!(target_os = "linux");
+/// chooses the window, so the window shows screens and that picker only; a Mac shares whole
+/// screens.
+const LISTS_WINDOWS: bool = cfg!(windows);
 /// The stream's sound can be limited to chosen applications (Linux, where it is captured one
 /// application at a time); elsewhere it is the shared window's own, or with a screen every
 /// application's but RustCord's.
@@ -145,6 +147,7 @@ pub struct GoLive {
     /// Your own picture on your tile.
     pub preview: Option<egui::TextureHandle>,
     preview_seq: u64,
+    live: crate::live::Live,
 }
 
 impl GoLive {
@@ -189,6 +192,7 @@ pub struct Watching {
     requested_at: Instant,
     pub frame: Option<egui::TextureHandle>,
     seq: u64,
+    live: crate::live::Live,
     pub size: (u32, u32),
     pub volume: f32,
     /// Muted for you (the stream's "Mute"); `volume` stays for unmuting.
@@ -398,52 +402,52 @@ enum PickerMsg {
     Thumb(String, voice::VideoFrame),
 }
 
-/// Copy a frame into a texture (a video frame is opaque, so straight RGBA is
-/// already "premultiplied").
+/// A video frame as the drawing code takes it: its pixels are shared, not copied.
+/// `None`: it has no (whole) picture.
+pub(crate) fn picture(f: &voice::VideoFrame, mirrored: bool) -> Option<VideoImage> {
+    let size = [f.width as usize, f.height as usize];
+    let pixels = match &f.pixels {
+        voice::Pixels::Rgba(rgba) => {
+            if rgba.len() < size[0] * size[1] * 4 {
+                return None;
+            }
+            VideoPixels::Rgba(rgba.clone())
+        }
+        #[cfg(target_os = "macos")]
+        voice::Pixels::Surface(surface) => VideoPixels::Surface(surface.clone()),
+    };
+    (size[0] > 0 && size[1] > 0).then_some(VideoImage { size, pixels, mirrored })
+}
+
+/// Show a frame in a texture.
 pub(crate) fn upload(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return;
+    if let Some(image) = picture(f, false) {
+        show(ctx, slot, name, image);
     }
-    // Opaque RGBA bytes are already Color32's layout: one memcpy, not a
-    // per-pixel conversion (a 1440p frame is 14.7 MB, many times a second).
-    let pixels: Vec<Color32> = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]).to_vec();
-    show(ctx, slot, name, egui::ColorImage { size: [w, h], pixels });
 }
 
 /// [`upload`], flipped left to right: your own camera as a mirror shows you.
 pub(crate) fn upload_mirrored(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    if let Some(img) = mirrored(f) {
-        show(ctx, slot, name, img);
+    if let Some(image) = picture(f, true) {
+        show(ctx, slot, name, image);
     }
 }
 
-fn mirrored(f: &voice::VideoFrame) -> Option<egui::ColorImage> {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return None;
-    }
-    let pixels = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]);
-    let pixels = pixels.chunks_exact(w).flat_map(|row| row.iter().rev().copied()).collect();
-    Some(egui::ColorImage { size: [w, h], pixels })
-}
-
-fn show(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, img: egui::ColorImage) {
+pub(crate) fn show(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, image: VideoImage) {
     match slot {
-        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-        None => *slot = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
+        Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+        None => *slot = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR)),
     }
 }
 
 #[test]
-fn a_mirrored_picture_flips_each_row_only() {
+fn a_picture_that_stops_short_is_left_alone() {
     let rgba: Vec<u8> = (1..=6u8).flat_map(|p| [p, 0, 0, 255]).collect();
-    let frame = voice::VideoFrame { width: 3, height: 2, rgba: rgba.into(), seq: 1 };
-    let img = mirrored(&frame).unwrap();
-    assert_eq!(img.size, [3, 2]);
-    assert_eq!(img.pixels.iter().map(|p| p.r()).collect::<Vec<_>>(), [3, 2, 1, 6, 5, 4]);
-    // A picture that stops short is left alone.
-    assert!(mirrored(&voice::VideoFrame { height: 3, ..frame }).is_none());
+    let frame = voice::VideoFrame { width: 3, height: 2, pixels: voice::Pixels::Rgba(rgba.into()), seq: 1 };
+    let image = picture(&frame, true).unwrap();
+    assert!(image.size == [3, 2] && image.mirrored);
+    assert!(picture(&voice::VideoFrame { height: 3, ..frame.clone() }, false).is_none());
+    assert!(picture(&voice::VideoFrame { height: 0, ..frame }, false).is_none());
 }
 
 /// A watched stream's picture in `rect`: fitted (or filling it, `cover`),
@@ -780,6 +784,7 @@ impl RustCord {
             requested_at: Instant::now(),
             preview: None,
             preview_seq: 0,
+            live: Default::default(),
         });
     }
 
@@ -937,6 +942,7 @@ impl RustCord {
             requested_at: Instant::now(),
             frame: None,
             seq: 0,
+            live: Default::default(),
             size: (16, 9),
             volume: self.voice_ui.prefs.stream_volumes.get(&streamer.0).map_or(1.0, |v| v / 100.0),
             muted: self.voice_ui.prefs.stream_mutes.contains(&streamer.0),
@@ -1111,7 +1117,7 @@ impl RustCord {
                     h.stop();
                 }
                 log::info!("go live: connecting (stream {})", g.gen);
-                self.backend.send(Command::GoLiveConnect { gen: g.gen, cfg: c, source: g.source.clone(), quality: g.quality, audio: g.audio });
+                self.backend.send(Command::GoLiveConnect { gen: g.gen, cfg: c, source: g.source.clone(), quality: g.quality, audio: g.audio, live: g.live.clone() });
             }
         }
         for w in self.watching.iter_mut().filter(|w| !w.setup.started) {
@@ -1123,7 +1129,7 @@ impl RustCord {
                     h.stop();
                 }
                 log::info!("watch: connecting (stream {})", w.gen);
-                self.backend.send(Command::WatchConnect { gen: w.gen, cfg: c });
+                self.backend.send(Command::WatchConnect { gen: w.gen, cfg: c, live: w.live.clone() });
             }
         }
     }
@@ -1300,13 +1306,13 @@ impl RustCord {
             if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()).filter(|f| f.seq != w.seq) {
                 w.seq = f.seq;
                 w.size = (f.width, f.height);
-                upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), &f);
+                w.live.upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), picture(&f, false), f.seq);
             }
         }
         if let Some(g) = self.go_live.as_mut() {
             if let Some(f) = g.handle.as_ref().and_then(|h| h.preview()).filter(|f| f.seq != g.preview_seq) {
                 g.preview_seq = f.seq;
-                upload(ctx, &mut g.preview, "go-live-preview", &f);
+                g.live.upload(ctx, &mut g.preview, "go-live-preview", picture(&f, false), f.seq);
             }
         }
     }
@@ -1996,7 +2002,7 @@ impl RustCord {
                         }
                     } else {
                         let mut job = egui::text::LayoutJob::simple_singleline(
-                            crate::i18n::tr("Your desktop asks which screen or window to share.").into(),
+                            crate::i18n::tr(if cfg!(target_os = "linux") { "Your desktop asks which screen or window to share." } else { "Entire Screen" }).into(),
                             medium(14.0),
                             t.text_muted,
                         );

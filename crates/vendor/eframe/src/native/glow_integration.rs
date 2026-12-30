@@ -37,6 +37,7 @@ use crate::{
 };
 
 use super::{
+    live,
     epi_integration, event_loop_context,
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
@@ -75,6 +76,9 @@ struct GlowWinitRunning<'app> {
     /// RustCord: when each viewport's next frame may start (see [`Pace`]).
     pace: ViewportIdMap<Pace>,
 
+    /// RustCord: when a video was last painted without the UI (see [`live`]).
+    live: Option<Instant>,
+
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
 }
@@ -109,6 +113,10 @@ struct Pace {
 struct OnScreen {
     look: Look,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// `shapes` as painted, kept while a video plays (see [`live`]), and
+    /// [`egui_glow::Painter::uploaded`] when they were.
+    primitives: Option<Vec<egui::ClippedPrimitive>>,
+    uploaded: u64,
     at: Instant,
 }
 
@@ -358,6 +366,13 @@ impl<'app> GlowWinitApp<'app> {
                 });
         }
 
+        {
+            let event_loop_proxy = self.repaint_proxy.lock().clone();
+            live::set_wake(move || {
+                event_loop_proxy.send_event(UserEvent::LiveVideo).ok();
+            });
+        }
+
         #[cfg(feature = "accesskit")]
         {
             let event_loop_proxy = self.repaint_proxy.lock().clone();
@@ -438,6 +453,7 @@ impl<'app> GlowWinitApp<'app> {
             app,
             on_screen: Default::default(),
             pace: Default::default(),
+            live: None,
             display: None,
         }))
     }
@@ -497,6 +513,10 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
         } else {
             Ok(EventResult::Wait)
         }
+    }
+
+    fn paint_live(&mut self) -> crate::Result<Option<Instant>> {
+        self.running.as_mut().map_or(Ok(None), |running| running.paint_live())
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
@@ -662,6 +682,10 @@ impl<'app> GlowWinitRunning<'app> {
         // paints nothing between the clear colour and egui), so a frame that
         // looks like the one on screen makes no GL calls at all.
 
+        // RustCord: videos' newest pictures (see [`live`]).
+        let live_textures = live::upload(&mut self.painter.borrow_mut());
+        live::forget_nested();
+
         // ------------------------------------------------------------
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
@@ -679,8 +703,10 @@ impl<'app> GlowWinitRunning<'app> {
             painter,
             on_screen,
             pace,
+            live: live_at,
             ..
         } = self;
+        let playing = live_at.is_some_and(|at| at.elapsed().as_secs() < 1);
 
         let mut glutin = glutin.borrow_mut();
         let mut painter = painter.borrow_mut();
@@ -755,6 +781,7 @@ impl<'app> GlowWinitRunning<'app> {
             && !viewport
                 .actions_requested
                 .contains(&ActionRequested::Screenshot)
+            && (live_textures.is_empty() || !shapes.iter().any(|clipped| live::uses(&clipped.shape, &live_textures)))
             && on_screen
                 .get(&viewport_id)
                 .is_some_and(|last| last.shows(&look, &shapes));
@@ -765,6 +792,8 @@ impl<'app> GlowWinitRunning<'app> {
                 OnScreen {
                     look,
                     shapes: shapes.clone(),
+                    primitives: None,
+                    uploaded: 0,
                     at: Instant::now(),
                 },
             );
@@ -790,6 +819,10 @@ impl<'app> GlowWinitRunning<'app> {
                 &textures_delta,
             );
             egui_glow::painter::PaintCounts::add_time(&counts.paint_us, step);
+            if let Some(last) = on_screen.get_mut(&viewport_id).filter(|_| playing) {
+                last.primitives = Some(clipped_primitives);
+                last.uploaded = painter.uploaded();
+            }
         } else {
             egui_glow::painter::PaintCounts::add_time(&counts.check_us, step);
         }
@@ -886,6 +919,73 @@ impl<'app> GlowWinitRunning<'app> {
         } else {
             Ok(EventResult::Wait)
         }
+    }
+
+    /// RustCord: see [`live`].
+    fn paint_live(&mut self) -> Result<Option<Instant>> {
+        let (ids, nested) = live::waiting();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        if nested {
+            self.integration.egui_ctx.request_repaint();
+            return Ok(None);
+        }
+        let showing: Vec<ViewportId> = self
+            .on_screen
+            .iter()
+            .filter(|(_, last)| last.look.shown && last.shapes.iter().any(|clipped| live::uses(&clipped.shape, &ids)))
+            .map(|(id, _)| *id)
+            .collect();
+        // (None: the pictures wait for the next frame of the UI.)
+        let Some(next) = showing.iter().filter_map(|id| self.pace.get(id)).map(|pace| pace.next).max() else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        if started < next {
+            return Ok(Some(next));
+        }
+        let interval = self.frame_interval(showing[0]);
+        let mut glutin = self.glutin.borrow_mut();
+        let mut painter = self.painter.borrow_mut();
+        let GlutinWindowContext { viewports, current_gl_context, not_current_gl_context, .. } = &mut *glutin;
+        let mut uploaded = false;
+        for id in showing {
+            let (Some(last), Some(viewport)) = (self.on_screen.get_mut(&id), viewports.get(&id)) else { continue };
+            let (Some(window), Some(gl_surface)) = (&viewport.window, &viewport.gl_surface) else { continue };
+            let size: [u32; 2] = window.inner_size().into();
+            if size != last.look.size || window.is_minimized() == Some(true) {
+                continue;
+            }
+            change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
+            if !std::mem::replace(&mut uploaded, true) {
+                live::upload(&mut painter);
+            }
+            painter.clear(size, last.look.clear_color);
+            let step = Instant::now();
+            let pixels_per_point = last.look.pixels_per_point;
+            let primitives = last.primitives.get_or_insert_with(|| self.integration.egui_ctx.tessellate(last.shapes.clone(), pixels_per_point));
+            if last.uploaded == painter.uploaded() {
+                painter.paint_again(size, pixels_per_point, primitives);
+            } else {
+                painter.paint_primitives(size, pixels_per_point, primitives);
+                last.uploaded = painter.uploaded();
+            }
+            egui_glow::painter::PaintCounts::add_time(&egui_glow::painter::PAINTED.paint_us, step);
+            let work = started.elapsed();
+            let step = Instant::now();
+            if let Some(context) = current_gl_context.as_ref() {
+                gl_surface.swap_buffers(context)?;
+            }
+            egui_glow::painter::PaintCounts::add_time(&egui_glow::painter::PAINTED.swap_us, step);
+            last.at = Instant::now();
+            if let Some(pace) = self.pace.get_mut(&id) {
+                let lead = pace.work.max(work) * 5 / 4 + std::time::Duration::from_micros(1500);
+                pace.next = last.at + interval.saturating_sub(lead);
+            }
+        }
+        self.live = Some(Instant::now());
+        Ok(None)
     }
 
     /// RustCord: how often the display under the viewport shows a new frame
@@ -1685,6 +1785,7 @@ fn render_immediate_viewport(
     // ---------------------------------------------------
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+    live::nested(&clipped_primitives);
 
     let mut glutin = glutin.borrow_mut();
 

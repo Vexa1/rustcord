@@ -57,16 +57,23 @@ mod reorder;
 #[cfg(test)]
 use crate::video_codec::is_keyframe;
 
+/// Told of a stream's new pictures, from the thread that made them.
+pub(crate) type Wake = Box<dyn Fn(Option<&crate::VideoFrame>) + Send + Sync>;
+
 /// Where decoded pictures go: the newest one, shared with the application.
 pub(crate) struct Output {
     pub latest: Mutex<Option<crate::VideoFrame>>,
-    pub wake: Box<dyn Fn() + Send + Sync>,
+    /// Called with every new picture, and without one when none will come any more.
+    pub wake: Wake,
     /// The stream's statistics (watching: decoder and receiver; streaming: encoder and
     /// sender), read through `WatchHandle::stats` / `StreamHandle::stats`.
     pub stats: Arc<Counters>,
 }
 impl Output {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_pictures(move |_| wake())
+    }
+    pub fn with_pictures(wake: impl Fn(Option<&crate::VideoFrame>) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             latest: Mutex::new(None),
             wake: Box::new(wake),
@@ -864,26 +871,72 @@ impl Publisher {
         let frame = crate::VideoFrame {
             width: u32::try_from(width).map_err(|_| "Invalid video picture size")?,
             height: u32::try_from(height).map_err(|_| "Invalid video picture size")?,
-            rgba: pixels,
+            pixels: crate::Pixels::Rgba(pixels),
             seq: self.seq,
         };
+        self.show(frame);
+        Ok(())
+    }
+    /// Make a picture the latest one as it is, without reading its pixels.
+    #[cfg(target_os = "macos")]
+    pub fn publish_surface(&mut self, width: usize, height: usize, picture: macvideo::PixelBuffer) -> Result<(), &'static str> {
+        self.seq += 1;
+        let frame = crate::VideoFrame {
+            width: u32::try_from(width).map_err(|_| "Invalid video picture size")?,
+            height: u32::try_from(height).map_err(|_| "Invalid video picture size")?,
+            pixels: crate::Pixels::Surface(picture),
+            seq: self.seq,
+        };
+        self.show(frame);
+        Ok(())
+    }
+    fn show(&mut self, frame: crate::VideoFrame) {
+        let shown = frame.clone();
         let previous = self
             .sink
             .latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(frame);
-        self.spare = previous.map(|frame| frame.rgba);
-        (self.sink.wake)();
-        Ok(())
+        self.spare = previous.and_then(|frame| match frame.pixels {
+            crate::Pixels::Rgba(pixels) => Some(pixels),
+            #[cfg(target_os = "macos")]
+            crate::Pixels::Surface(_) => None,
+        });
+        (self.sink.wake)(Some(&shown));
     }
+}
+
+/// What a decoder hands over: its picture's planes, or (macOS) a picture in the graphics
+/// card's memory.
+enum Picture<'a> {
+    Planes(&'a Planes<'a>),
+    #[cfg(target_os = "macos")]
+    Surface(macvideo::PixelBuffer),
+}
+
+/// Reads a macOS picture as [`Planes`].
+#[cfg(target_os = "macos")]
+pub(crate) fn planes_of(picture: &macvideo::PixelBuffer, read: impl FnOnce(&Planes<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    if picture.layout() != Some(macvideo::Layout::Nv12 { full_range: false }) {
+        return Err("Unexpected video picture format");
+    }
+    picture.read(|planes| {
+        read(&Planes {
+            width: planes.width,
+            height: planes.height,
+            y: planes.first,
+            y_stride: planes.first_stride,
+            chroma: Chroma::Interleaved { uv: planes.second, stride: planes.second_stride },
+        })
+    })?
 }
 
 /// Decoder preference for one sender, lowered when a decoder fails on intact data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
     /// Media Foundation with DXVA (Windows; software inside the same transform when the GPU
-    /// path is unavailable).
+    /// path is unavailable), or VideoToolbox (macOS).
     Hardware,
     /// Media Foundation without a GPU device (Windows).
     MediaFoundation,
@@ -892,17 +945,19 @@ enum Tier {
 impl Tier {
     /// Where a new decoder starts: on the GPU unless Video Hardware Acceleration is off.
     fn first() -> Self {
-        if !cfg!(target_os = "windows") {
-            Self::OpenH264
-        } else if crate::settings::video_hardware_acceleration() {
+        let accelerated = crate::settings::video_hardware_acceleration();
+        if cfg!(any(target_os = "windows", target_os = "macos")) && accelerated {
             Self::Hardware
-        } else {
+        } else if cfg!(target_os = "windows") {
             Self::MediaFoundation
+        } else {
+            Self::OpenH264
         }
     }
     fn next(self) -> Option<Self> {
         match self {
-            Self::Hardware => Some(Self::MediaFoundation),
+            Self::Hardware if cfg!(target_os = "windows") => Some(Self::MediaFoundation),
+            Self::Hardware => Some(Self::OpenH264),
             Self::MediaFoundation => Some(Self::OpenH264),
             Self::OpenH264 => None,
         }
@@ -913,6 +968,8 @@ impl Tier {
 enum Backend {
     #[cfg(target_os = "windows")]
     MediaFoundation(crate::video_decode_windows::Decoder),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(macvideo::decode::Decoder),
     OpenH264(openh264::decoder::Decoder),
 }
 impl Backend {
@@ -923,7 +980,11 @@ impl Backend {
                 crate::video_decode_windows::Decoder::new(tier == Tier::Hardware)
                     .map(Self::MediaFoundation)
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            Tier::Hardware => Ok(Self::VideoToolbox(macvideo::decode::Decoder::new())),
+            #[cfg(target_os = "macos")]
+            Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Tier::Hardware | Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
             Tier::OpenH264 => openh264::decoder::Decoder::new()
                 .map(Self::OpenH264)
@@ -938,6 +999,10 @@ impl Backend {
             }
             #[cfg(target_os = "windows")]
             Self::MediaFoundation(_) => Engine::MediaFoundation,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(decoder) if decoder.hardware() => Engine::VideoToolboxHardware,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(_) => Engine::VideoToolbox,
             Self::OpenH264(_) => Engine::OpenH264,
         }
     }
@@ -946,11 +1011,16 @@ impl Backend {
         &mut self,
         data: &[u8],
         keyframe: bool,
-        deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>,
+        deliver: &mut dyn FnMut(Picture<'_>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         match self {
             #[cfg(target_os = "windows")]
-            Self::MediaFoundation(decoder) => decoder.decode(data, keyframe, deliver),
+            Self::MediaFoundation(decoder) => decoder.decode(data, keyframe, &mut |planes| deliver(Picture::Planes(planes))),
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(decoder) => match decoder.decode(data)? {
+                Some(picture) => deliver(Picture::Surface(picture)),
+                None => Ok(()),
+            },
             Self::OpenH264(decoder) => {
                 use openh264::formats::YUVSource;
                 let _ = keyframe;
@@ -958,7 +1028,7 @@ impl Backend {
                     Ok(Some(picture)) => {
                         let (width, height) = picture.dimensions();
                         let (y_stride, u_stride, v_stride) = picture.strides();
-                        deliver(&Planes {
+                        deliver(Picture::Planes(&Planes {
                             width,
                             height,
                             y: picture.y(),
@@ -969,7 +1039,7 @@ impl Backend {
                                 u_stride,
                                 v_stride,
                             },
-                        })
+                        }))
                     }
                     Ok(None) => Ok(()),
                     Err(_) => Err("OpenH264 could not decode the picture"),
@@ -1004,7 +1074,7 @@ fn decode_frame(
     decoders: &mut HashMap<u64, Decoding>,
     tiers: &mut HashMap<u64, (Tier, Instant)>,
     counters: &DecoderCounters,
-    deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>,
+    deliver: &mut dyn FnMut(Picture<'_>) -> Result<(), &'static str>,
 ) -> Result<Option<Engine>, ()> {
     let user = frame.user;
     let now = Instant::now();
@@ -1050,9 +1120,9 @@ fn decode_frame(
         let mut pictures = 0;
         let result = decoding
             .backend
-            .decode(&frame.data, frame.keyframe, &mut |planes| {
+            .decode(&frame.data, frame.keyframe, &mut |picture| {
                 pictures += 1;
-                deliver(planes)
+                deliver(picture)
             });
         if result.is_ok() {
             if pictures > 0 {
@@ -1145,38 +1215,57 @@ fn decode_loop(
         let show = pending.load(Ordering::Acquire) == 0
             || shown_at.is_none_or(|at| at.elapsed() >= MAX_UNSHOWN);
         let started = Instant::now();
-        let mut deliver = |planes: &Planes<'_>| -> Result<(), &'static str> {
-            if !bounded(planes.width, planes.height) {
+        let mut deliver = |picture: Picture<'_>| -> Result<(), &'static str> {
+            let (source_width, source_height) = match &picture {
+                Picture::Planes(planes) => (planes.width, planes.height),
+                #[cfg(target_os = "macos")]
+                Picture::Surface(picture) => (picture.width(), picture.height()),
+            };
+            if !bounded(source_width, source_height) {
                 return Err("Video picture exceeds the supported size");
             }
-            planes.validate()?;
+            match &picture {
+                Picture::Planes(planes) => planes.validate()?,
+                #[cfg(target_os = "macos")]
+                Picture::Surface(_) => {}
+            }
             counters.pictures.fetch_add(1, Ordering::Relaxed);
             stats.frame();
-            stats.set_size(planes.width, planes.height);
+            stats.set_size(source_width, source_height);
             if !show || !lifetime.load(Ordering::Acquire) {
                 return Ok(());
             }
             // Sideways pictures are bounded by their width as shown.
             let sideways = frame.rotation % 2 == 1;
             let (width, height) = if sideways {
-                let (shown_width, shown_height) = output_size(planes.height, planes.width);
+                let (shown_width, shown_height) = output_size(source_height, source_width);
                 (shown_height, shown_width)
             } else {
-                output_size(planes.width, planes.height)
+                output_size(source_width, source_height)
             };
             let (shown_width, shown_height) = if sideways { (height, width) } else { (width, height) };
-            let mut converted = Ok(());
-            publisher.publish(shown_width, shown_height, |out| {
-                if frame.rotation == 0 {
-                    converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, out);
-                    return;
-                }
-                upright.resize(out.len(), 0);
-                converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, &mut upright);
-                crate::video_rgba::rotate(&upright, width, height, frame.rotation, out);
-            })?;
+            let mut convert = |planes: &Planes<'_>| {
+                let mut converted = Ok(());
+                publisher.publish(shown_width, shown_height, |out| {
+                    if frame.rotation == 0 {
+                        converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, out);
+                        return;
+                    }
+                    upright.resize(out.len(), 0);
+                    converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, &mut upright);
+                    crate::video_rgba::rotate(&upright, width, height, frame.rotation, out);
+                })?;
+                converted
+            };
+            match picture {
+                Picture::Planes(planes) => convert(planes)?,
+                #[cfg(target_os = "macos")]
+                Picture::Surface(picture) if frame.rotation == 0 => publisher.publish_surface(width, height, picture)?,
+                #[cfg(target_os = "macos")]
+                Picture::Surface(picture) => planes_of(&picture, |planes| convert(planes))?,
+            }
             shown_at = Some(Instant::now());
-            converted
+            Ok(())
         };
         let decoded = decode_frame(&frame, &mut decoders, &mut tiers, counters, &mut deliver);
         record_decode_time(counters, started.elapsed());
@@ -1609,9 +1698,9 @@ mod tests {
         }
         let frame = sink.latest().unwrap();
         assert_eq!((frame.width, frame.height), (64, 48));
-        assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+        assert_eq!(frame.rgba().unwrap().len(), 64 * 48 * 4);
         // An all-zero YUV picture is dark green in BT.601; alpha is opaque.
-        assert_eq!(frame.rgba[3], 255);
+        assert_eq!(frame.rgba().unwrap()[3], 255);
         assert!(frame.seq >= 1);
         let pictures = queue.counters.pictures.load(Ordering::Relaxed);
         assert!(pictures >= 1, "{pictures}");
@@ -1684,7 +1773,7 @@ mod tests {
             }
             let frame = sink.latest().unwrap();
             assert_eq!((frame.width, frame.height), size, "{rotation} quarter turns");
-            assert_eq!(frame.rgba.len(), 96 * 64 * 4);
+            assert_eq!(frame.rgba().unwrap().len(), 96 * 64 * 4);
         }
     }
 
@@ -1784,13 +1873,13 @@ mod tests {
         let first = Arc::as_ptr(publisher.spare.as_ref().unwrap());
         publisher.publish(2, 2, |out| out.fill(3)).unwrap();
         let latest = sink.latest().unwrap();
-        assert_eq!((latest.seq, latest.rgba[0]), (3, 3));
-        assert_eq!(Arc::as_ptr(&latest.rgba), first, "released buffer reused");
+        assert_eq!((latest.seq, latest.rgba().unwrap()[0]), (3, 3));
+        assert_eq!(Arc::as_ptr(&latest.rgba().unwrap()), first, "released buffer reused");
         // A picture the application still holds is never overwritten.
         let held = sink.latest().unwrap();
         publisher.publish(2, 2, |out| out.fill(4)).unwrap();
         publisher.publish(2, 2, |out| out.fill(5)).unwrap();
-        assert_eq!(held.rgba[0], 3);
-        assert_eq!(sink.latest().unwrap().rgba[0], 5);
+        assert_eq!(held.rgba().unwrap()[0], 3);
+        assert_eq!(sink.latest().unwrap().rgba().unwrap()[0], 5);
     }
 }

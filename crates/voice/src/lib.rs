@@ -854,7 +854,7 @@ pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFr
     Some(VideoFrame {
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        rgba: Arc::new(rgba),
+        pixels: Pixels::Rgba(Arc::new(rgba)),
         seq: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
     })
 }
@@ -876,15 +876,42 @@ impl Default for StreamQuality {
     }
 }
 
-/// One decoded or captured RGBA8 frame (unpremultiplied, row-major, `width * height * 4`
-/// bytes). Cloning is cheap; the pixels are shared.
+/// One decoded or captured picture. Cloning is cheap; the pixels are shared.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub pixels: Pixels,
     /// Increases with every new frame.
     pub seq: u64,
+}
+/// Where a [`VideoFrame`]'s pixels are.
+#[derive(Clone)]
+pub enum Pixels {
+    /// RGBA8 (unpremultiplied, row-major, `width * height * 4` bytes).
+    Rgba(Arc<Vec<u8>>),
+    /// macOS: as the video hardware or the screen capture left them, in memory the graphics
+    /// card draws from. Its own size can differ from the frame's.
+    #[cfg(target_os = "macos")]
+    Surface(macvideo::PixelBuffer),
+}
+impl VideoFrame {
+    /// The pixels as RGBA8, converted if they aren't. `None` if they can't be read.
+    pub fn rgba(&self) -> Option<Arc<Vec<u8>>> {
+        match &self.pixels {
+            Pixels::Rgba(rgba) => Some(rgba.clone()),
+            #[cfg(target_os = "macos")]
+            Pixels::Surface(picture) => {
+                let (width, height) = (self.width as usize, self.height as usize);
+                let mut rgba = vec![0; width * height * 4];
+                video_receive::planes_of(picture, |planes| {
+                    video_rgba::to_rgba(planes, width, height, &mut Vec::new(), &mut rgba)
+                })
+                .ok()?;
+                Some(Arc::new(rgba))
+            }
+        }
+    }
 }
 impl fmt::Debug for VideoFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1159,8 +1186,8 @@ impl VoiceHandle {
     /// other application and mixes them; on older Windows the share continues without audio;
     /// Linux captures every other application through PulseAudio or PipeWire and mixes them).
     /// A Linux portal source captures what [`ScreenSource::pick`] approved, or opens the
-    /// desktop's picker first if it wasn't picked. `wake` is called (from any thread) when a
-    /// new preview frame is ready. Returns at once; failures, a cancelled picker included,
+    /// desktop's picker first if it wasn't picked. `wake` is called (from any thread) with
+    /// every new preview picture, and with none when no more will come. Returns at once; failures, a cancelled picker included,
     /// arrive as `StreamEvent::Disconnected`.
     #[allow(clippy::too_many_arguments)] // The documented public API.
     pub fn start_stream(
@@ -1170,12 +1197,12 @@ impl VoiceHandle {
         quality: StreamQuality,
         with_audio: bool,
         rt: tokio::runtime::Handle,
-        wake: impl Fn() + Send + Sync + 'static,
+        wake: impl Fn(Option<&VideoFrame>) + Send + Sync + 'static,
         on_event: impl Fn(StreamEvent) + Send + Sync + 'static,
     ) -> StreamHandle {
         let events = Events::new(on_event);
         let (stopper, mut stop) = Stopper::new();
-        let preview = video_receive::Output::new(wake);
+        let preview = video_receive::Output::with_pictures(wake);
         let preview_wanted = Arc::new(AtomicBool::new(true));
         let followed = Arc::new(AtomicU64::new(0));
         let (changes, changed) = tokio::sync::mpsc::channel(1);
@@ -1257,13 +1284,13 @@ impl VoiceHandle {
     /// Watch someone's Go Live: decode H.264 (Media Foundation with DXVA where available,
     /// else its software decoder, else OpenH264) to RGBA (at most 2560 wide) and play the
     /// stream's audio through this call's speakers (while the call runs and is not
-    /// deafened). `wake` is called (from any thread) on every new frame. Returns at once;
+    /// deafened). `wake` is called (from any thread) with every new picture. Returns at once;
     /// failures arrive as `StreamEvent::Disconnected`.
     pub fn watch_stream(
         &self,
         cfg: StreamConfig,
         rt: tokio::runtime::Handle,
-        wake: impl Fn() + Send + Sync + 'static,
+        wake: impl Fn(Option<&VideoFrame>) + Send + Sync + 'static,
         on_event: impl Fn(StreamEvent) + Send + Sync + 'static,
     ) -> WatchHandle {
         let url = transport::endpoint(&cfg.endpoint);
@@ -1275,12 +1302,12 @@ impl VoiceHandle {
         cfg: StreamConfig,
         url: Result<String, &'static str>,
         rt: &tokio::runtime::Handle,
-        wake: impl Fn() + Send + Sync + 'static,
+        wake: impl Fn(Option<&VideoFrame>) + Send + Sync + 'static,
         on_event: impl Fn(StreamEvent) + Send + Sync + 'static,
     ) -> WatchHandle {
         let events = Events::new(on_event);
         let (stopper, mut stop) = Stopper::new();
-        let output = video_receive::Output::new(wake);
+        let output = video_receive::Output::with_pictures(wake);
         let volume = Arc::new(AtomicU16::new(100));
         let inner = Arc::new(WatchInner {
             stopper,
@@ -1636,7 +1663,7 @@ mod tests {
                 StreamQuality::default(),
                 false,
                 runtime.handle().clone(),
-                || {},
+                |_| {},
                 move |event| callback(event),
             );
             let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1660,7 +1687,7 @@ mod tests {
         let watch = handle.watch_stream(
             stream_config("evil.example.com:443"),
             runtime.handle().clone(),
-            || {},
+            |_| {},
             move |event| callback(event),
         );
         watch.set_volume(1.5);
@@ -1690,7 +1717,7 @@ mod tests {
             stream_config("unused"),
             Ok(format!("ws://{address}")),
             runtime.handle(),
-            || {},
+            |_| {},
             move |event| callback(event),
         );
         let _socket = listener.accept().unwrap();
@@ -1716,7 +1743,7 @@ mod tests {
             stream_config("unused"),
             Ok(format!("ws://{address}")),
             runtime.handle(),
-            || {},
+            |_| {},
             move |event| callback(event),
         );
         let _socket = listener.accept().unwrap();

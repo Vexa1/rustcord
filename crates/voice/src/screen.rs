@@ -4,16 +4,16 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: screen capture on Windows and Linux (macOS capture removed; other
-// platforms report that sharing is unsupported; Linux capture is in `screen/*_linux.rs`,
-// adapted from a later Serein); cameras on Windows, Linux and, experimentally, macOS;
+// RustCord changes: screen capture on Windows, Linux and macOS (RustCord's own on macOS, in
+// `screen/macos.rs`; Linux capture is in `screen/*_linux.rs`, adapted from a later Serein);
+// cameras on Windows, Linux and, experimentally, macOS;
 // RustCord's quality presets and Discord-like bitrates; a
 // downscaled (1280 wide), demand-driven preview instead of a full-size one; raw frame
 // buffers recycled between capture and encoder; 5 s keyframe interval; statistics.
 // Pacing, keyframe handling, bitrate adaptation and the encoder fallback follow Serein.
 //! Explicitly selected, memory-only screen capture and H.264 encoding for Go Live.
 use crate::{stats::Counters, video_receive::VideoSink};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 use crate::{stats::Engine, video_receive::Publisher};
 use std::sync::{
     Arc,
@@ -38,7 +38,7 @@ mod camera_dshow;
 #[cfg(target_os = "windows")]
 #[path = "screen/capture_windows.rs"]
 mod capture;
-#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+#[cfg(any(test, target_os = "windows"))]
 #[path = "screen/convert.rs"]
 mod convert;
 #[cfg(target_os = "linux")]
@@ -50,6 +50,9 @@ mod hardware;
 #[cfg(target_os = "linux")]
 #[path = "screen/linux.rs"]
 mod linux;
+#[cfg(target_os = "macos")]
+#[path = "screen/macos.rs"]
+mod macos;
 #[cfg(target_os = "linux")]
 #[path = "screen/portal_linux.rs"]
 mod portal;
@@ -66,6 +69,8 @@ pub(crate) use linux::Pick;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {}
 
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+const UNSUPPORTED: &str = "Screen sharing is available on Windows, Linux and macOS only";
 pub(crate) const MAX_RAW_BYTES: usize = 3840 * 2160 * 4;
 pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 1024 * 1024;
 /// Widest local preview handed to the application: sharp on a large tile, yet a quarter of
@@ -290,7 +295,7 @@ impl Settings {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
 pub(crate) struct RawFrame {
     pub width: u32,
     pub height: u32,
@@ -337,8 +342,10 @@ pub(crate) fn sources() -> Result<Vec<NativeSource>, &'static str> {
     return capture::sources();
     #[cfg(target_os = "linux")]
     return Ok(linux::sources());
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    Err("Screen sharing is available on Windows and Linux only")
+    #[cfg(target_os = "macos")]
+    return Ok(macos::sources());
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    Err(UNSUPPORTED)
 }
 
 /// The other applications playing sound now, by name (Linux and Windows; elsewhere empty).
@@ -426,7 +433,9 @@ pub(crate) fn thumbnail(id: SourceId, max_width: usize) -> Option<(usize, usize,
         downscale_bgra(&frame, width, height, &mut rgba).ok()?;
         Some((width, height, rgba))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    return macos::thumbnail(id, max_width);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (id, max_width);
         None
@@ -440,10 +449,12 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
     return capture::source_size(id);
     #[cfg(target_os = "linux")]
     return linux::source_size(id);
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    return macos::source_size(id);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = id;
-        Err("Screen sharing is available on Windows and Linux only")
+        Err(UNSUPPORTED)
     }
 }
 
@@ -474,9 +485,7 @@ impl Worker {
         preview_wanted: Arc<AtomicBool>,
         followed: Arc<AtomicU64>,
     ) -> Result<(Self, Video), &'static str> {
-        // macOS: cameras only (experimental), no screens.
-        let supported = cfg!(any(target_os = "windows", target_os = "linux"))
-            || (cfg!(target_os = "macos") && matches!(settings.source, SourceId::Camera(_)));
+        let supported = cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos"));
         if !settings.valid() || !supported {
             return Err("Screen sharing is unavailable for these settings or this platform");
         }
@@ -524,7 +533,7 @@ impl Worker {
                 if let Err(reason) = result {
                     let _ = worker_failure.set(reason);
                     // No picture will wake the application any more: this tells it to look.
-                    (shared.preview.wake)();
+                    (shared.preview.wake)(None);
                 }
                 // Closing the frame queue tells the transport capture ended.
                 drop(send);
@@ -598,7 +607,7 @@ struct Shared {
     audio_epoch: Arc<AtomicU64>,
     preview: VideoSink,
     preview_wanted: Arc<AtomicBool>,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     followed: Arc<AtomicU64>,
 }
 
@@ -609,7 +618,7 @@ fn encode_loop(
     _audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
     _changes: &std::sync::mpsc::Receiver<Change>,
 ) -> Result<(), &'static str> {
-    Err("Screen sharing is available on Windows and Linux only")
+    Err(UNSUPPORTED)
 }
 
 /// Linux captures, scales and (on the GPU where it can) encodes in one GStreamer pipeline.
@@ -623,8 +632,19 @@ fn encode_loop(
     linux::run(shared, send, audio, changes)
 }
 
+/// macOS captures, scales and encodes in the graphics card's memory.
+#[cfg(target_os = "macos")]
+fn encode_loop(
+    shared: &Shared,
+    send: &tokio::sync::mpsc::Sender<EncodedFrame>,
+    audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+    changes: &std::sync::mpsc::Receiver<Change>,
+) -> Result<(), &'static str> {
+    macos::run(shared, send, audio, changes)
+}
+
 /// One running capture and the queues between it and the encoder.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 struct Capturing {
     frames: std::sync::mpsc::Receiver<RawFrame>,
     recycle: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -633,13 +653,12 @@ struct Capturing {
     /// A picture the encoder has not taken yet; the capture skips pictures meanwhile.
     pending: Arc<AtomicBool>,
     /// Windows: unfreezes a game whose exclusive fullscreen froze the picture.
-    #[cfg(target_os = "windows")]
     fullscreen: Option<capture::Watch>,
     /// Dropping it ends the capture.
     _source: Box<dyn std::any::Any>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 impl Capturing {
     fn start(
         settings: Settings,
@@ -650,7 +669,6 @@ impl Capturing {
         let (recycle, recycled) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
         let stopped = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "windows")]
         let mut fullscreen = None;
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
@@ -667,7 +685,6 @@ impl Capturing {
                     },
                 )?)
             }
-            #[cfg(target_os = "windows")]
             _ => {
                 let mut capture = capture::Capture::start(
                     settings,
@@ -685,25 +702,19 @@ impl Capturing {
                 fullscreen = capture.take_watch();
                 Box::new(capture)
             }
-            #[cfg(not(target_os = "windows"))]
-            _ => {
-                let _ = audio;
-                return Err("Screen sharing is available on Windows only");
-            }
         };
         Ok(Self {
             frames,
             recycle,
             stopped,
             pending,
-            #[cfg(target_os = "windows")]
             fullscreen,
             _source: source,
         })
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 impl Drop for Capturing {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -846,7 +857,7 @@ impl PreviewPacer {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 fn encode_loop(
     shared: &Shared,
     send: &tokio::sync::mpsc::Sender<EncodedFrame>,
@@ -872,7 +883,6 @@ fn encode_loop(
     // RTP timestamps count from the start of this share, across changes of what it shows.
     let origin = Instant::now();
     let mut capture = Capturing::start(settings, shared, audio.clone())?;
-    #[cfg(target_os = "windows")]
     let mut resume = Resume::new(settings);
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
@@ -901,26 +911,18 @@ fn encode_loop(
                 Err(_) => Capturing::start(settings, shared, audio.clone())?,
             };
             switched = true;
-            #[cfg(target_os = "windows")]
-            {
-                resume = Resume::new(settings);
-            }
+            resume = Resume::new(settings);
         } else if capture.stopped.load(Ordering::Acquire) {
             if matches!(settings.source, SourceId::Camera(_)) {
                 return Err("The camera stopped; it may have been unplugged");
             }
-            #[cfg(not(target_os = "windows"))]
-            return Err("The selected screen or window stopped sharing");
-            #[cfg(target_os = "windows")]
-            {
-                drop(capture);
-                let over = || stop.load(Ordering::Acquire) || send.is_closed();
-                match resume.again(&mut settings, shared, &audio, over)? {
-                    Some(again) => capture = again,
-                    None => return Ok(()),
-                }
-                switched = true;
+            drop(capture);
+            let over = || stop.load(Ordering::Acquire) || send.is_closed();
+            match resume.again(&mut settings, shared, &audio, over)? {
+                Some(again) => capture = again,
+                None => return Ok(()),
             }
+            switched = true;
         }
         if switched {
             // A new size or rate needs a new encoder, which starts with a keyframe; system
@@ -952,7 +954,6 @@ fn encode_loop(
                 None
             }
             // A game picked from RustCord is minimized until the switch back to it.
-            #[cfg(target_os = "windows")]
             Err(mpsc::RecvTimeoutError::Timeout) if capture::source_minimized(settings.source) => {
                 first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
                 None
@@ -966,13 +967,10 @@ fn encode_loop(
         if stop.load(Ordering::Acquire) || send.is_closed() {
             break;
         }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(watch) = &mut capture.fullscreen {
-                watch.tick();
-            }
-            resume.tick();
+        if let Some(watch) = &mut capture.fullscreen {
+            watch.tick();
         }
+        resume.tick();
         let now = Instant::now();
         let fresh = frame.is_some();
         if fresh {
@@ -1061,7 +1059,7 @@ fn encode_loop(
 
 /// Keep the newest captured picture (returning the replaced buffer to capture) and decide
 /// whether to encode now: fresh pictures always, the retained one for a keyframe request.
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
 fn retain_screen_frame(
     latest: &mut Option<RawFrame>,
     previous: Option<RawFrame>,
@@ -1207,61 +1205,9 @@ impl ScreenEncoder {
     }
 }
 
-/// macOS (cameras only, experimental): OpenH264, without a hardware encoder yet.
-#[cfg(target_os = "macos")]
-struct ScreenEncoder {
-    software: openh264::encoder::Encoder,
-    /// Reused I420 picture.
-    i420: Vec<u8>,
-    settings: Settings,
-    bitrate: u32,
-}
-
-#[cfg(target_os = "macos")]
-impl ScreenEncoder {
-    fn new(settings: Settings, bitrate: u32) -> Result<Self, &'static str> {
-        Ok(Self {
-            software: encoder(settings, bitrate)?,
-            i420: Vec::new(),
-            settings,
-            bitrate,
-        })
-    }
-
-    /// As on Windows without a hardware encoder: a restart (and a keyframe) only for
-    /// large moves.
-    fn set_bitrate(&mut self, bitrate: u32) -> Result<bool, &'static str> {
-        if !software_rate_change(self.bitrate, bitrate) {
-            return Ok(false);
-        }
-        self.software = encoder(self.settings, bitrate)?;
-        self.bitrate = bitrate;
-        Ok(true)
-    }
-
-    fn engine(&self) -> Engine {
-        Engine::OpenH264
-    }
-
-    fn encode(
-        &mut self,
-        frame: &RawFrame,
-        force_keyframe: bool,
-    ) -> Result<(Vec<u8>, bool), &'static str> {
-        let size = (self.settings.width as usize, self.settings.height as usize);
-        encode_bgra(
-            &mut self.software,
-            &mut self.i420,
-            frame,
-            size,
-            force_keyframe,
-        )
-    }
-}
-
 /// Scale `frame` into a reused I420 picture of `width` x `height` and encode it with
 /// OpenH264.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", all(test, target_os = "macos")))]
 fn encode_bgra(
     encoder: &mut openh264::encoder::Encoder,
     i420: &mut Vec<u8>,
@@ -1382,7 +1328,7 @@ fn encode_yuv(
     Ok((data, is_keyframe))
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
 fn validate_frame(frame: &RawFrame) -> Result<(usize, usize), &'static str> {
     let row_bytes = (frame.width as usize)
         .checked_mul(4)
@@ -1415,7 +1361,7 @@ pub(crate) fn preview_size(width: usize, height: usize, max_width: usize) -> (us
 
 /// Scale a BGRA capture into RGBA (opaque), averaging a 2x2 tap footprint per pixel, in
 /// parallel row bands (a 1280-wide preview of a 1440p capture is ~1M pixels).
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
 pub(crate) fn downscale_bgra(
     frame: &RawFrame,
     width: usize,

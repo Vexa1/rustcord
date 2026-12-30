@@ -1051,7 +1051,7 @@ impl ImageLoader for VideoLoader {
 
 /// MP4 → frames scaled to fit `limits` (see [`decode_limits`]), with their
 /// timing (GIF clips).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn decode_mp4(bytes: &[u8], (max_w, max_h, max_frames): (usize, usize, usize)) -> Result<Clip, String> {
     let limit = max_frames * 3;
     // When the file says how many frames it has, only those the clip keeps
@@ -1079,9 +1079,50 @@ fn decode_mp4(bytes: &[u8], (max_w, max_h, max_frames): (usize, usize, usize)) -
 /// profile, B-frames, GPU-assisted), handing each frame (timestamp in 100 ns,
 /// image made by `scale` from the decoder's) to `on_frame` until it returns
 /// false.
-#[cfg(any(windows, target_os = "linux"))]
-pub fn mp4_frames(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> ColorImage, on_frame: &mut dyn FnMut(i64, ColorImage) -> bool) -> Result<(), String> {
-    mp4_frames_ctl(MediaSrc::Bytes(bytes), scale, &mut || None, &mut |_| {}, on_frame)
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub fn mp4_frames<T>(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> T, on_frame: &mut dyn FnMut(i64, T) -> bool) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    return mp4_frames_ctl(MediaSrc::Bytes(bytes), scale, &mut || None, &mut |_| {}, on_frame);
+    #[cfg(target_os = "macos")]
+    mac_read_frames(bytes, scale, on_frame)
+}
+
+/// macOS reads videos from files only (AVFoundation picks the format by the name).
+#[cfg(target_os = "macos")]
+fn mac_read_frames<T>(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> T, on_frame: &mut dyn FnMut(i64, T) -> bool) -> Result<(), String> {
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file = Temp(std::env::temp_dir().join(format!("rustcord-{:016x}.mp4", rand::random::<u64>())));
+    std::fs::write(&file.0, bytes).map_err(|e| e.to_string())?;
+    let mut unreadable = None;
+    let any = macvideo::clip::pictures(&file.0, |picture, at| {
+        let size = [picture.width(), picture.height()];
+        let img = picture.read(|planes| {
+            let row = |y: usize, out: &mut [u8]| {
+                let line = planes.first.get(y * planes.first_stride..).unwrap_or_default();
+                for (to, from) in out.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                    to.copy_from_slice(&[from[2], from[1], from[0], 255]);
+                }
+            };
+            scale(&FrameRows { size, at, row: &row })
+        });
+        match img {
+            Ok(img) => on_frame(at, img),
+            Err(e) => {
+                unreadable = Some(e);
+                false
+            }
+        }
+    })?;
+    match unreadable {
+        Some(e) => Err(e.into()),
+        None if any => Ok(()),
+        None => Err("no video frames".into()),
+    }
 }
 
 /// Where a video comes from: bytes already in memory (short GIF clips), or
@@ -1481,8 +1522,17 @@ impl YuvToRgb {
 /// fewer pictures (4.4 MB on average for GIF picker clips, 6.8 MB without).
 /// A clip starts at a key frame, which is also the first frame shown, so the
 /// picture is the same.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn mp4_first_frame(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> ColorImage) -> Result<Option<ColorImage>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut first = None;
+        mac_read_frames(bytes, scale, &mut |_, img| {
+            first = Some(img);
+            false
+        })?;
+        Ok(first)
+    }
     #[cfg(windows)]
     {
         let mut first = None;
@@ -1511,12 +1561,12 @@ pub fn mp4_first_frame(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> ColorImage) -
 /// position to jump to (100 ns; decoding resumes at the key frame before it),
 /// and `on_duration` is told the clip's length once, when it is known.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn mp4_frames_ctl(
+pub fn mp4_frames_ctl<T>(
     src: MediaSrc,
-    scale: &dyn Fn(&FrameRows) -> ColorImage,
+    scale: &dyn Fn(&FrameRows) -> T,
     seek: &mut dyn FnMut() -> Option<i64>,
     on_duration: &mut dyn FnMut(i64),
-    on_frame: &mut dyn FnMut(i64, ColorImage) -> bool,
+    on_frame: &mut dyn FnMut(i64, T) -> bool,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1532,13 +1582,13 @@ pub fn mp4_frames_ctl(
 /// frames then come out in the order they are decoded, which is only the
 /// showing order up to the first B-frame.
 #[cfg(windows)]
-fn read_frames(
+fn read_frames<T>(
     src: MediaSrc,
     low_latency: bool,
-    scale: &dyn Fn(&FrameRows) -> ColorImage,
+    scale: &dyn Fn(&FrameRows) -> T,
     seek: &mut dyn FnMut() -> Option<i64>,
     on_duration: &mut dyn FnMut(i64),
-    on_frame: &mut dyn FnMut(i64, ColorImage) -> bool,
+    on_frame: &mut dyn FnMut(i64, T) -> bool,
 ) -> Result<(), String> {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -1806,7 +1856,7 @@ pub fn mp4_audio_stream(
 /// A looping clip from decoded frames: `frames` are those stored, `times`
 /// their timestamps (100 ns units), `stamps` every decoded frame's. Each kept
 /// frame shows until the next kept one; at most `max_frames` are kept.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn clip_from_frames(frames: Frames, times: &[i64], stamps: &[i64], max_frames: usize) -> Result<Clip, String> {
     let (Some(&start), Some(&last)) = (times.first(), stamps.last()) else {
         return Err("no frames decoded".into());
@@ -1832,7 +1882,7 @@ fn clip_from_frames(frames: Frames, times: &[i64], stamps: &[i64], max_frames: u
 
 /// How many pictures an MP4's video track has (its sample table's count),
 /// read from the file's boxes; `None` when it can't be read.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn mp4_frame_count(bytes: &[u8]) -> Option<usize> {
     /// The boxes in `data`: (type, contents).
     fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
@@ -2091,12 +2141,12 @@ impl Drop for GstSource {
 /// its timestamp (100 ns) from the file (or counted at ~30 a second when it
 /// has none); `seek` is asked before every frame, like on Windows.
 #[cfg(target_os = "linux")]
-fn gst_read_frames(
+fn gst_read_frames<T>(
     src: MediaSrc,
-    scale: &dyn Fn(&FrameRows) -> ColorImage,
+    scale: &dyn Fn(&FrameRows) -> T,
     seek: &mut dyn FnMut() -> Option<i64>,
     on_duration: &mut dyn FnMut(i64),
-    on_frame: &mut dyn FnMut(i64, ColorImage) -> bool,
+    on_frame: &mut dyn FnMut(i64, T) -> bool,
 ) -> Result<(), String> {
     let mut play = GstSource::start(src, GstKind::Video)?;
     let mut told_duration = false;
@@ -2227,7 +2277,7 @@ pub fn mp4_audio_stream(
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn decode_mp4(_bytes: &[u8], _limits: (usize, usize, usize)) -> Result<Clip, String> {
     Err("video decoding is only available on Windows".into())
 }
@@ -2441,6 +2491,16 @@ pub fn fit_within(frame: &FrameRows, max_w: usize, max_h: usize) -> ColorImage {
         Some(to) => crate::net_images::rgba_into_image(to, shrink_rows(frame.size, to, frame.row)),
         None => crate::net_images::rgba_into_image(frame.size, frame.rgba()),
     }
+}
+
+/// [`fit_within`], for a picture shown once: its bytes go to the graphics card as they are.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn fit_video(frame: &FrameRows, max_w: usize, max_h: usize) -> eframe::egui::epaint::VideoImage {
+    let (size, rgba) = match shrunk_size(frame.size, max_w, max_h) {
+        Some(to) => (to, shrink_rows(frame.size, to, frame.row)),
+        None => (frame.size, frame.rgba()),
+    };
+    eframe::egui::epaint::VideoImage { size, pixels: eframe::egui::epaint::VideoPixels::Rgba(rgba.into()), mirrored: false }
 }
 
 /// A decoded video frame of `size` pixels, still in the decoder's memory:

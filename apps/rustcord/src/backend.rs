@@ -281,9 +281,9 @@ pub enum Command {
     /// Op 22.
     StreamSetPaused { key: String, paused: bool },
     /// Open your stream's media connection (needs the running call).
-    GoLiveConnect { gen: u64, cfg: voice::StreamConfig, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool },
+    GoLiveConnect { gen: u64, cfg: voice::StreamConfig, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool, live: crate::live::Live },
     /// Open a watched stream's media connection.
-    WatchConnect { gen: u64, cfg: voice::StreamConfig },
+    WatchConnect { gen: u64, cfg: voice::StreamConfig, live: crate::live::Live },
     /// A request of the login page to Discord's API, made on RustCord's own
     /// connection (see `discord::http::page_request`) unless `wanted` is
     /// cleared first (the login is RustCord's, or the page is gone); `reply`
@@ -477,6 +477,18 @@ impl Emitter {
         move || {
             if let Some(ctx) = ctx.get() {
                 ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Puts a stream's pictures on the screen as they come.
+    fn picture_waker(&self, live: crate::live::Live) -> impl Fn(Option<&voice::VideoFrame>) + Send + Sync + 'static {
+        let ctx = self.ctx.clone();
+        move |frame| {
+            let Some(ctx) = ctx.get() else { return };
+            match frame {
+                Some(frame) => live.arrived(ctx, crate::golive::picture(frame, false), frame.seq),
+                None => ctx.request_repaint(),
             }
         }
     }
@@ -2048,8 +2060,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let _ = g.send(GatewayCommand::Send(serde_json::json!({ "op": 22, "d": { "stream_key": key, "paused": paused } })));
                 }
             }
-            Command::GoLiveConnect { gen, cfg, source, quality, audio } => {
-                let (em2, wake) = (em.clone(), em.waker());
+            Command::GoLiveConnect { gen, cfg, source, quality, audio, live } => {
+                let (em2, wake) = (em.clone(), em.picture_waker(live));
                 match &call {
                     Some(c) => {
                         let h = c.start_stream(cfg, source, quality, audio, tokio::runtime::Handle::current(), wake, move |e| em2.emit(Event::Stream(gen, e)));
@@ -2058,8 +2070,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     None => em.emit(Event::Stream(gen, voice::StreamEvent::Disconnected { reason: Some("you're not connected to voice".into()) })),
                 }
             }
-            Command::WatchConnect { gen, cfg } => {
-                let (em2, wake) = (em.clone(), em.waker());
+            Command::WatchConnect { gen, cfg, live } => {
+                let (em2, wake) = (em.clone(), em.picture_waker(live));
                 match &call {
                     Some(c) => {
                         let h = c.watch_stream(cfg, tokio::runtime::Handle::current(), wake, move |e| em2.emit(Event::Stream(gen, e)));

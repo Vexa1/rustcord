@@ -127,13 +127,15 @@ raw-window-handle = "0.6"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Videos and GIF clips (src/video_player.rs, src/video.rs).
+macvideo = { path = "../../crates/macvideo" }
 # The Process Viewer's memory and processor figures (src/diagnostics.rs), and
 # clips' frames in memory of their own (src/video.rs).
 libc = "0.2"
 # The Dock icon's unread badge and the Edit menu (src/tray.rs), at the
 # versions wry already uses.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSRange", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSRange", "NSURL"] }
 # (and the spell checker, src/spellcheck.rs, and the game overlay's panels,
 # src/overlay/mac.rs)
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSColor", "NSCursor", "NSDockTile", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSSpellChecker", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }

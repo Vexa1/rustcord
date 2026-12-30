@@ -84,6 +84,10 @@ features = ["std"]
 [dependencies.memoffset]
 version = "0.9"
 
+# RustCord: draws videos from memory the graphics card shares (see src/surface.rs).
+[target."cfg(target_os = \"macos\")".dependencies.macvideo]
+path = "../../macvideo"
+
 [dev-dependencies.glutin]
 version = "0.32.0"
 

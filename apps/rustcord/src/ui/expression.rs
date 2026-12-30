@@ -671,14 +671,14 @@ fn first_frame(bytes: &[u8]) -> Result<ColorImage, String> {
     if let Ok(img) = crate::net_images::decode_limited(bytes) {
         return Ok(shrink(img));
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         // An MP4 clip: decode one frame and stop.
         // (As `shrink` does a picture's, from the decoder's memory.)
         let scale = |f: &crate::video::FrameRows| f.thumbnail(MAX_POSTER).unwrap_or_else(|| crate::net_images::rgba_into_image(f.size, f.rgba()));
         crate::video::mp4_first_frame(bytes, &scale)?.ok_or_else(|| "no video frames".to_string())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err("video stills need Windows".into())
 }
 

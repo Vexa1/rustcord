@@ -160,8 +160,13 @@ pub struct Painter {
     /// RustCord: every mesh of a frame, gathered for one upload (see `upload_meshes`).
     staged_vertices: Vec<Vertex>,
     staged_indices: Vec<u32>,
+    /// RustCord: counts the uploads (see [`Painter::uploaded`]).
+    uploads: u64,
 
     textures: HashMap<egui::TextureId, glow::Texture>,
+    /// RustCord: draws videos' pictures into their textures on the graphics card.
+    #[cfg(target_os = "macos")]
+    pub(crate) surfaces: crate::surface::Surfaces,
 
     next_native_tex_id: u64,
 
@@ -385,7 +390,10 @@ impl Painter {
                 element_array_buffer,
                 staged_vertices: Vec::new(),
                 staged_indices: Vec::new(),
+                uploads: 0,
                 textures: Default::default(),
+                #[cfg(target_os = "macos")]
+                surfaces: Default::default(),
                 next_native_tex_id: 1 << 32,
                 textures_to_destroy: Vec::new(),
                 destroyed: false,
@@ -527,6 +535,34 @@ impl Painter {
         pixels_per_point: f32,
         clipped_primitives: &[egui::ClippedPrimitive],
     ) {
+        self.uploads += 1;
+        self.paint(screen_size_px, pixels_per_point, clipped_primitives, true);
+    }
+
+    /// RustCord: which primitives the graphics card has the vertices of: those
+    /// painted when this was the same.
+    pub fn uploaded(&self) -> u64 {
+        self.uploads
+    }
+
+    /// RustCord: [`Self::paint_primitives`] with the primitives painted last
+    /// (see [`Self::uploaded`]), whose textures may have changed since.
+    pub fn paint_again(
+        &mut self,
+        screen_size_px: [u32; 2],
+        pixels_per_point: f32,
+        clipped_primitives: &[egui::ClippedPrimitive],
+    ) {
+        self.paint(screen_size_px, pixels_per_point, clipped_primitives, false);
+    }
+
+    fn paint(
+        &mut self,
+        screen_size_px: [u32; 2],
+        pixels_per_point: f32,
+        clipped_primitives: &[egui::ClippedPrimitive],
+        upload: bool,
+    ) {
         crate::profile_function!();
         self.assert_not_destroyed();
 
@@ -540,7 +576,9 @@ impl Painter {
             PAINTED.vertices.fetch_add(vertices as u64, Relaxed);
         }
 
-        self.upload_meshes(clipped_primitives);
+        if upload {
+            self.upload_meshes(clipped_primitives);
+        }
         // RustCord: what the last draw left set, so unchanged state isn't set again.
         let mut state = DrawState::default();
         let mut first_index = 0;
@@ -739,7 +777,37 @@ impl Painter {
 
                 self.upload_texture_srgb(delta.pos, image.size, delta.options, &data);
             }
+            egui::ImageData::Video(image) => self.set_video(tex_id, glow_texture, image, delta.options),
         };
+    }
+
+    /// RustCord: a video's next picture, for the texture that is bound.
+    fn set_video(&mut self, tex_id: egui::TextureId, texture: glow::Texture, image: &egui::epaint::VideoImage, options: egui::TextureOptions) {
+        use egui::epaint::VideoPixels;
+        let [w, h] = image.size;
+        let _ = (tex_id, texture);
+        match &image.pixels {
+            VideoPixels::Rgba(pixels) if image.mirrored => {
+                let mut turned = Vec::with_capacity(pixels.len());
+                for row in pixels.chunks_exact((w * 4).max(4)) {
+                    turned.extend(row.rchunks_exact(4).flatten());
+                }
+                self.upload_texture_srgb(None, [w, h], options, &turned);
+            }
+            VideoPixels::Rgba(pixels) => self.upload_texture_srgb(None, [w, h], options, pixels),
+            #[cfg(target_os = "macos")]
+            VideoPixels::Surface(picture) => {
+                let format = if self.srgb_textures { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
+                if w <= self.max_texture_side && h <= self.max_texture_side && self.surfaces.draw(&self.gl, tex_id, texture, format, picture, [w, h], image.mirrored) {
+                    return;
+                }
+                unsafe { self.gl.bind_texture(glow::TEXTURE_2D, Some(texture)) };
+                match crate::surface::rgba(picture, [w, h], image.mirrored) {
+                    Some(pixels) => self.upload_texture_srgb(None, [w, h], options, &pixels),
+                    None => log::warn!("a video's picture could not be read"),
+                }
+            }
+        }
     }
 
     fn upload_texture_srgb(
@@ -848,6 +916,8 @@ impl Painter {
         if let Some(old_tex) = self.textures.remove(&tex_id) {
             unsafe { self.gl.delete_texture(old_tex) };
         }
+        #[cfg(target_os = "macos")]
+        self.surfaces.free(&self.gl, tex_id);
     }
 
     /// Get the [`glow::Texture`] bound to a [`egui::TextureId`].
@@ -935,6 +1005,8 @@ impl Painter {
             unsafe {
                 self.destroy_gl();
             }
+            #[cfg(target_os = "macos")]
+            self.surfaces.destroy(&self.gl);
             self.destroyed = true;
         }
     }

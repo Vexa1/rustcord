@@ -707,6 +707,10 @@ impl RustCord {
         // A slider being dragged keeps the controls up, even with the pointer off the video.
         let sliding = seeking || ui.ctx().is_being_dragged(id.with("volume"));
         if ui.rect_contains_pointer(rect) || !st.playing || sliding {
+            // (The picture alone doesn't lay the controls out again.)
+            if st.playing {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
             painter.rect_filled(bar, Rounding { sw: rounding, se: rounding, nw: 0.0, ne: 0.0 }, Color32::from_black_alpha(153));
             // 32 px buttons with white 24 px icons: play at the far left,
             // volume and full screen at the far right.

@@ -232,11 +232,11 @@ pub fn url_encode(s: &str) -> String {
         .collect()
 }
 
-// Only Windows and Linux can decode MP4 clips and their poster frames.
+// Where RustCord decodes MP4 clips and their poster frames.
 // The image decoder handles GIFs on every platform.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const GIF_FORMAT: &str = "mp4";
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 const GIF_FORMAT: &str = "gif";
 
 /// The GIF picker's first page, the way Discord web asks for it when the
@@ -2198,7 +2198,7 @@ mod tests {
     #[test]
     fn gif_requests_ask_like_discord_web() {
         let format = match std::env::consts::OS {
-            "windows" | "linux" => "mp4",
+            "windows" | "linux" | "macos" => "mp4",
             _ => "gif",
         };
         assert_eq!(gif_path(GifList::FirstPage, "en-US"), format!("/gifs/trending?locale=en-US&media_format={format}"));
