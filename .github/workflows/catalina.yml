@@ -6,6 +6,11 @@ on:
   push:
     branches: [catalina-build]
   workflow_dispatch:
+    inputs:
+      intel:
+        description: "Use an Intel Mac (GitHub often has none free)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +26,8 @@ env:
 
 jobs:
   dmg:
-    runs-on: macos-15-intel
+    # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
+    runs-on: ${{ inputs.intel && 'macos-15-intel' || 'macos-15' }}
     env:
       # Full optimisation. Ivy Bridge is the oldest CPU in any Mac that runs Catalina.
       CARGO_PROFILE_RELEASE_LTO: fat
@@ -36,6 +42,8 @@ jobs:
         run: brew install nasm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
 
@@ -65,9 +73,10 @@ jobs:
           path: dist/smoke/
           if-no-files-found: ignore
 
-  # The Mac's video hardware, the drawing code and the app, on a real Intel Mac.
+  # The Mac's video hardware, the drawing code and the app, on a real Mac.
   test:
-    runs-on: macos-15-intel
+    # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
+    runs-on: ${{ inputs.intel && 'macos-15-intel' || 'macos-15' }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
