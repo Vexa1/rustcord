@@ -1831,7 +1831,7 @@ impl Tessellator {
             path::rounded_rectangle(&mut self.scratchpad_points, rect, rounding);
             path.add_line_loop(&self.scratchpad_points);
             let path_stroke = PathStroke::from(stroke).outside();
-            if uv.is_positive() {
+            if is_textured(uv) {
                 // Textured
                 let uv_from_pos = |p: Pos2| {
                     pos2(
@@ -1871,7 +1871,7 @@ impl Tessellator {
             return false;
         }
         let shadow = blur_width > 0.0;
-        let textured = uv.is_positive();
+        let textured = is_textured(uv);
         // Square corners tessellate into a handful of vertices anyway.
         if (r <= 0.0 && !shadow) || (shadow && (textured || !stroke.is_empty())) {
             return false;
@@ -2389,6 +2389,12 @@ fn path_bounding_box() {
             &mut mesh,
         );
     }
+}
+
+/// RustCord: whether a rectangle shows a picture. (egui asks `uv.is_positive()`, which draws a
+/// picture that is flipped, its UVs running backwards, as plain white.)
+fn is_textured(uv: Rect) -> bool {
+    uv.width() != 0.0 && uv.height() != 0.0
 }
 
 /// The glyphs of `row` again, four times, most of a pixel off to each corner,

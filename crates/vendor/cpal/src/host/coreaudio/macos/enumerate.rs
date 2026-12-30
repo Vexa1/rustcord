@@ -12,9 +12,11 @@ use objc2_core_audio::{
     AudioObjectPropertyAddress,
 };
 
+use objc2_core_foundation::{CFRetained, CFString};
+
 use super::{check_os_status, Device};
 pub use crate::iter::{SupportedInputConfigs, SupportedOutputConfigs};
-use crate::Error;
+use crate::{traits::DeviceTrait, Error};
 
 unsafe fn audio_devices() -> Result<Vec<AudioDeviceID>, Error> {
     let property_address = AudioObjectPropertyAddress {
@@ -110,7 +112,52 @@ pub fn default_input_device() -> Option<Device> {
     Some(device)
 }
 
+/// RustCord: the device its Go Live makes to hear the Mac's sound (`macvideo::sound`): what is
+/// played there goes to the speakers and to the stream.
+const STREAM_SOUND_UID: &str = "dev.RustCord.StreamSound";
+
+/// RustCord: the speakers behind [`STREAM_SOUND_UID`].
+fn speakers_behind(device: &Device) -> Option<Device> {
+    const MAIN_SUB_DEVICE: u32 = u32::from_be_bytes(*b"amst");
+    let address = AudioObjectPropertyAddress {
+        mSelector: MAIN_SUB_DEVICE,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut uid: *mut CFString = std::ptr::null_mut();
+    let mut size = mem::size_of::<*mut CFString>() as u32;
+    // SAFETY: the property is a CFString that the caller owns.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device.audio_device_id,
+            NonNull::from(&address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut uid).cast(),
+        )
+    };
+    if status != kAudioHardwareNoError {
+        return None;
+    }
+    // SAFETY: as above.
+    let uid = unsafe { CFRetained::from_raw(NonNull::new(uid)?) }.to_string();
+    Devices::new().ok()?.find(|device| device.id().is_ok_and(|id| id.id() == uid))
+}
+
 pub fn default_output_device() -> Option<Device> {
+    let device = system_default_output_device()?;
+    // RustCord: its own sound (the call, above all) must not go into its stream, so
+    // while that listens in, the default output is the speakers behind it.
+    if device.id().is_ok_and(|id| id.id() == STREAM_SOUND_UID) {
+        if let Some(speakers) = speakers_behind(&device) {
+            return Some(Device { is_default_output: true, ..speakers });
+        }
+    }
+    Some(device)
+}
+
+fn system_default_output_device() -> Option<Device> {
     let property_address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,

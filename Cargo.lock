@@ -6179,6 +6179,7 @@ dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
  "bytemuck",
+ "chacha20poly1305",
  "chrono",
  "directories",
  "discord",

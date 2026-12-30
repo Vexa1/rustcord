@@ -73,6 +73,8 @@ whatlang = "0.18"
 zstd = { version = "0.14", default-features = false }
 # The update key's signature on installers (src/updater.rs); already in the
 # build through the voice crate's MLS.
+# The saved login's file on macOS (src/accounts.rs); in the build through the voice crate.
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 

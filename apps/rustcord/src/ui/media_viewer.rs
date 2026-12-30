@@ -723,3 +723,22 @@ impl RustCord {
         }
     }
 }
+
+/// egui drew a flipped picture as a white box (the fix is in `crates/vendor/epaint`).
+#[test]
+fn a_flipped_picture_keeps_its_texture() {
+    use egui::epaint::{Mesh, RectShape, TessellationOptions, Tessellator, TextureId};
+    let picture = TextureId::User(7);
+    for rounding in [0.0, 8.0] {
+        let shape = RectShape {
+            fill_texture_id: picture,
+            uv: Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)),
+            ..RectShape::filled(Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 50.0)), rounding, Color32::WHITE)
+        };
+        let mut mesh = Mesh::default();
+        Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]).tessellate_rect(&shape, &mut mesh);
+        assert_eq!(mesh.texture_id, picture);
+        let left = mesh.vertices.iter().min_by(|a, b| a.pos.x.total_cmp(&b.pos.x)).unwrap();
+        assert!(left.uv.x > 0.9, "{left:?}");
+    }
+}

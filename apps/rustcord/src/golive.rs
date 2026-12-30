@@ -379,6 +379,9 @@ pub struct SharePicker {
     /// Linux: the applications whose sound the stream shares (`None`: all of them), as
     /// `voice::set_stream_audio_apps` was last told.
     audio_apps: Option<Vec<String>>,
+    /// The virtual cable the Mac's sound is shared through is installed.
+    #[cfg(target_os = "macos")]
+    cable: bool,
     opened: u64,
 }
 
@@ -628,6 +631,8 @@ impl RustCord {
             options: None,
             playing: Playing::Unlisted,
             audio_apps: voice::stream_audio_choice(),
+            #[cfg(target_os = "macos")]
+            cable: macvideo::sound::cable().is_some(),
             opened: self.ctx.cumulative_pass_nr(),
         });
     }
@@ -2021,6 +2026,18 @@ impl RustCord {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
                             };
+                            #[cfg(target_os = "macos")]
+                            if !pk.cable && !mute {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(width - 48.0);
+                                        ui.label(RichText::new(crate::i18n::tr("To share your Mac's sound too, install BlackHole 2ch once (free) and restart your Mac. RustCord does the rest, and leaves its own sound out.")).size(13.0).color(t.text_muted));
+                                        ui.hyperlink_to(crate::i18n::tr("Get BlackHole"), "https://existential.audio/blackhole/");
+                                    });
+                                });
+                                ui.add_space(12.0);
+                            }
                             match &pk.sources {
                                 None => {
                                     ui.add_space(64.0);
@@ -2538,6 +2555,10 @@ pub(crate) fn resolution_label(height: u32) -> String {
     }
 }
 
+/// What Gaming streams at: the first of these you may use. Not 1440p on a Mac, whose video
+/// hardware would work almost twice as hard for it as for 1080p; Custom has it.
+const GAMING: &[(u32, u32)] = if cfg!(target_os = "macos") { &[(1080, 60), (720, 60), (720, 30)] } else { &[(1440, 60), (1080, 60), (720, 60), (720, 30)] };
+
 /// What a Stream Mode streams at for this account and server, from Discord's
 /// preset table: Gaming the best of 1440p60, 1080p60, 720p60 and 720p30 that
 /// you may use; Screenshare the screen's own size at 15 FPS with Nitro and at
@@ -2548,7 +2569,7 @@ pub(crate) fn preset_quality(preset: u8, premium_type: u8, guild_tier: Option<u8
         voice::StreamQuality { max_height, fps }
     };
     match preset {
-        PRESET_GAMING => first(&[(1440, 60), (1080, 60), (720, 60), (720, 30)]),
+        PRESET_GAMING => first(GAMING),
         PRESET_SCREENSHARE => first(&[(0, 15), (0, 5)]),
         _ => custom,
     }
@@ -2669,8 +2690,9 @@ mod tests {
         assert_eq!(preset_quality(PRESET_GAMING, 0, None, custom), q(720, 30));
         assert_eq!(preset_quality(PRESET_GAMING, 3, Some(0), custom), q(720, 30));
         assert_eq!(preset_quality(PRESET_GAMING, 0, Some(1), custom), q(720, 60));
-        assert_eq!(preset_quality(PRESET_GAMING, 0, Some(2), custom), q(1440, 60));
-        assert_eq!(preset_quality(PRESET_GAMING, 1, None, custom), q(1440, 60));
+        let best = q(GAMING[0].0, GAMING[0].1);
+        assert_eq!(preset_quality(PRESET_GAMING, 0, Some(2), custom), best);
+        assert_eq!(preset_quality(PRESET_GAMING, 1, None, custom), best);
         // Screenshare: Source at 15 FPS with Nitro, at 5 without.
         assert_eq!(preset_quality(PRESET_SCREENSHARE, 0, Some(3), custom), q(0, 5));
         assert_eq!(preset_quality(PRESET_SCREENSHARE, 1, None, custom), q(0, 5));

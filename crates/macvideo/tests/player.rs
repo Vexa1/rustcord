@@ -42,6 +42,16 @@ fn main() {
         player.seek(1.0);
         until("the picture at one second", Box::new(|| player.picture().is_some_and(|(_, at)| (at - 1.0).abs() < 0.06)));
         assert!(!player.running());
+        // Picture by picture, both ways.
+        let mut at = player.position();
+        for by in [1, 1, -1] {
+            player.step(by);
+            until("the next picture", Box::new(|| player.picture().is_some()));
+            let now = player.position();
+            println!("step {by}: {at:.4} to {now:.4}");
+            assert!((now - at) * f64::from(by) > 0.001 && (now - at).abs() < 0.1, "{at} to {now}");
+            at = now;
+        }
         // The second that is left, twice as fast.
         player.play(2.0);
         let start = Instant::now();

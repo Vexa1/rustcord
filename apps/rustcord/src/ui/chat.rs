@@ -112,6 +112,10 @@ pub enum UiAction {
     /// Play / pause the inline video at this URL (starting it if needed).
     VideoToggle(String),
     VideoSeek(String, f32),
+    /// The pointer is on a video that isn't playing.
+    VideoAhead(String),
+    /// So many pictures on (or back), paused.
+    VideoStep(i32),
     /// The seek bar is being dragged over this part (0 to 1) of the video.
     #[cfg(target_os = "macos")]
     VideoScrub(f32),
@@ -2489,9 +2493,30 @@ impl RustCord {
                         v.stop();
                     }
                     self.video_channel = self.current_channel;
-                    self.video_player = Some(crate::video_player::VideoPlayer::start(&self.ctx, url, self.prefs.media_muted, self.prefs.media_volume));
+                    let (muted, volume) = (self.prefs.media_muted, self.prefs.media_volume);
+                    self.video_player = Some(match self.video_ahead.take() {
+                        Some((ahead, _, Some(mut p))) if ahead == url && p.state().error.is_none() => {
+                            p.begin(muted, volume);
+                            p
+                        }
+                        _ => crate::video_player::VideoPlayer::start(&self.ctx, url, muted, volume),
+                    });
                 }
             },
+            UiAction::VideoAhead(url) => match &mut self.video_ahead {
+                // (Resting on it, not passing over it.)
+                Some((ahead, since, player)) if *ahead == url => {
+                    if player.is_none() && since.elapsed() >= super::embeds::VIDEO_REST {
+                        *player = Some(crate::video_player::VideoPlayer::ready(&self.ctx, url));
+                    }
+                }
+                _ => self.video_ahead = Some((url, std::time::Instant::now(), None)),
+            },
+            UiAction::VideoStep(pictures) => {
+                if let Some(p) = &mut self.video_player {
+                    p.step(pictures);
+                }
+            }
             UiAction::VideoSeek(url, f) => {
                 if let Some(p) = self.video_player.as_mut().filter(|p| p.url == url) {
                     p.seek(f);

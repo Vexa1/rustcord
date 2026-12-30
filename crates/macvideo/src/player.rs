@@ -9,6 +9,7 @@ use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_foundation::NSString;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -75,6 +76,8 @@ pub struct Player {
     output: Retained<AnyObject>,
     /// Jumps under way.
     seeks: Arc<AtomicUsize>,
+    /// The last change of RustCord's own output it has followed.
+    output_seen: Cell<u32>,
 }
 
 impl Drop for Player {
@@ -110,7 +113,9 @@ impl Player {
                 // (Once, here: changing it later sets the sound up anew.)
                 let _: () = msg_send![&*item, setAudioTimePitchAlgorithm: AVAudioTimePitchAlgorithmTimeDomain.cast::<AnyObject>()];
                 let player: Option<Retained<AnyObject>> = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
-                Some(Self { player: player?, item, output, seeks: Arc::default() })
+                let player = Self { player: player?, item, output, seeks: Arc::default(), output_seen: Cell::new(0) };
+                player.follow_output();
+                Some(player)
             }
         })
     }
@@ -145,10 +150,30 @@ impl Player {
         seconds(unsafe { msg_send![&*self.player, currentTime] }).unwrap_or(0.0)
     }
 
-    /// Plays at `speed` times its own (1: as recorded), voices at their own pitch.
+    /// Plays at `speed` times its own (1: as recorded), voices at their own pitch. It begins
+    /// with whatever has arrived, rather than once macOS expects no wait later on.
     pub fn play(&self, speed: f32) {
         // SAFETY: takes a float.
-        unsafe { msg_send![&*self.player, setRate: speed.clamp(0.1, 4.0)] }
+        unsafe { msg_send![&*self.player, playImmediatelyAtRate: speed.clamp(0.1, 4.0)] }
+    }
+
+    /// Goes `pictures` on (back, if negative) while paused: by the video's own pictures,
+    /// however long each one lasts.
+    pub fn step(&self, pictures: i32) {
+        // SAFETY: takes an NSInteger.
+        unsafe { msg_send![&*self.item, stepByCount: pictures as isize] }
+    }
+
+    /// Plays its sound where RustCord's own goes, which isn't the Mac's output while a
+    /// stream listens in there (see [`crate::sound`]). To be called now and then.
+    pub fn follow_output(&self) {
+        let mut seen = self.output_seen.get();
+        if let Some(output) = crate::sound::own_output(&mut seen) {
+            let output = output.map(|uid| NSString::from_str(&uid));
+            // SAFETY: a device's lasting name, or nil for the Mac's own output.
+            unsafe { msg_send![&*self.player, setAudioOutputDeviceUniqueID: output.as_deref()] }
+        }
+        self.output_seen.set(seen);
     }
 
     pub fn pause(&self) {

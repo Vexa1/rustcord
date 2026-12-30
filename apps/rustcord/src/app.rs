@@ -373,6 +373,8 @@ pub struct RustCord {
     pub audio: crate::audio::AudioPlayer,
     /// The inline video that is playing (one at a time), and its channel.
     pub video_player: Option<crate::video_player::VideoPlayer>,
+    /// The video the pointer rests on, since when, and its player once that is made ready.
+    pub video_ahead: Option<(String, Instant, Option<crate::video_player::VideoPlayer>)>,
     pub video_channel: Option<Id>,
     /// A provider's player (YouTube, Spotify…) open over an embed.
     pub embed_view: Option<crate::embed_view::EmbedView>,
@@ -1046,6 +1048,7 @@ impl RustCord {
             pending_dm_call: None,
             audio: crate::audio::AudioPlayer::with_volume(crate::audio::MediaVolume { level: prefs.media_volume, muted: prefs.media_muted }),
             video_player: None,
+            video_ahead: None,
             video_channel: None,
             embed_view: None,
             pending_place: None,
@@ -6217,6 +6220,10 @@ impl RustCord {
         if self.video_player.is_some() && self.video_channel != self.current_channel {
             self.video_player = None;
         }
+        // (Not clicked after all: what was made ready goes again.)
+        if self.video_ahead.as_ref().is_some_and(|(_, since, _)| since.elapsed() > Duration::from_secs(20)) {
+            self.video_ahead = None;
+        }
         if let Some(p) = &mut self.video_player {
             p.pump(ctx, &mut self.audio);
         }
@@ -6364,6 +6371,8 @@ impl eframe::App for RustCord {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_nav();
         self.save_window_place();
+        // (Its end gives a Mac its sound output back.)
+        self.go_live = None;
         self.close_call_popout();
         if self.zoom_unsaved.take().is_some() {
             self.save_prefs();
@@ -6674,6 +6683,7 @@ impl eframe::App for RustCord {
             let in_call = self.voice.is_some() || self.go_live.is_some() || !self.watching.is_empty();
             let busy = self.audio.is_playing() || self.gif_picker.is_some() || self.emoji_picker.is_some();
             crate::diagnostics::idle::note(input, foreground, busy, in_call);
+            voice::set_in_front(foreground);
         }
         self.decompress_closed(ctx);
         self.scans_frame(ctx);

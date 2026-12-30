@@ -158,6 +158,11 @@ fn main() -> eframe::Result<()> {
     linux::init();
     diagnostics::close_other_instances();
     diagnostics::idle::start();
+    // (Left by a RustCord that was stopped in the middle of a stream.)
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none() {
+        std::thread::spawn(macvideo::sound::tidy);
+    }
     i18n::init();
     let demo = std::env::args().any(|a| a == "--demo");
     // The network thread and the saved login's session start now, while the

@@ -79,6 +79,9 @@ struct Ctl {
     /// What the sound plays at (an `f32`'s bits): macOS plays it itself.
     #[cfg(target_os = "macos")]
     volume: std::sync::atomic::AtomicU32,
+    /// Pictures to go on (or back) by, while paused.
+    #[cfg(target_os = "macos")]
+    steps: std::sync::atomic::AtomicI32,
     /// How fast it plays, as an `f32`'s bits (0: as recorded, 1.0).
     speed: std::sync::atomic::AtomicU32,
     /// From the start again at the end.
@@ -473,6 +476,19 @@ impl VideoPlayer {
         Self::launch(ctx, url, muted, volume, None, false, None, (1.0, false))
     }
 
+    /// Open `url` ahead of the click that plays it: it stands at its first picture, with the
+    /// beginning of the video already there.
+    pub fn ready(ctx: &egui::Context, url: String) -> Self {
+        Self::launch(ctx, url, false, 1.0, None, true, None, (1.0, false))
+    }
+
+    /// Start playing one that was made [`ready`](Self::ready).
+    pub fn begin(&mut self, muted: bool, volume: f32) {
+        (self.muted, self.volume) = (muted, volume.clamp(0.0, 1.0));
+        self.apply_volume();
+        self.toggle();
+    }
+
     /// Start playing `url` (from its downloaded copy `local`, if there is
     /// one), from `at` seconds and paused if asked. The position is set
     /// before the threads start, so the sound never begins from the start.
@@ -683,6 +699,30 @@ impl VideoPlayer {
         self.seek(((st.position + secs).clamp(0.0, (d - 0.05).max(0.0)) / d) as f32);
     }
 
+    /// How far the arrow keys go (seconds): five, but in a short video a twelfth of it, so
+    /// that a key never jumps over the whole of it.
+    pub fn arrow_step(&self) -> f64 {
+        arrow_step(self.state().duration)
+    }
+
+    /// `pictures` on from the one it stands at (back, if negative), pausing it first.
+    pub fn step(&mut self, pictures: i32) {
+        if pictures == 0 {
+            return;
+        }
+        if self.state().playing {
+            self.toggle();
+        }
+        // (Suspended, or on another system: by the usual length of a picture.)
+        #[cfg(target_os = "macos")]
+        if self.suspended.is_none() && !self.shared.lock().is_ok_and(|s| s.finished) {
+            self.ctl.steps.fetch_add(pictures, Ordering::Relaxed);
+            self.ctl.wake();
+            return;
+        }
+        self.skip(f64::from(pictures) / 30.0);
+    }
+
     /// Jump to `fraction` (0–1) of the video.
     pub fn seek(&mut self, fraction: f32) {
         if let Some((st, finished, local)) = self.suspended.take() {
@@ -756,6 +796,15 @@ impl VideoPlayer {
         self.muted = self.volume <= 0.0;
         self.apply_volume();
     }
+}
+
+fn arrow_step(duration: Option<f64>) -> f64 {
+    duration.map_or(5.0, |d| (d / 12.0).clamp(0.1, 5.0))
+}
+
+#[test]
+fn arrows_go_by_the_videos_length() {
+    assert_eq!([None, Some(600.0), Some(60.0), Some(6.0), Some(0.5)].map(arrow_step), [5.0, 5.0, 5.0, 0.5, 0.1]);
 }
 
 /// Where downloaded copies go when a video can't be streamed.
@@ -1109,6 +1158,12 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
             (settled, ran, last, jumping, scrubbed) = (false, false, None, false, Some(to));
         }
         jumping &= player.seeking();
+        let steps = ctl.steps.swap(0, Ordering::Relaxed);
+        if steps != 0 && !playing {
+            player.step(steps);
+            settled = false;
+        }
+        player.follow_output();
         let wanted = ctl.volume.load(Ordering::Relaxed);
         if volume.replace(wanted) != Some(wanted) {
             player.set_volume(f32::from_bits(wanted));
@@ -1173,7 +1228,7 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
         }
         if !playing && settled && scrub.is_none() {
             let scrubbing = || ctl.scrub.lock().is_ok_and(|s| s.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(1)));
-            ctl.wait_while(|| ctl.paused.load(Ordering::Relaxed) && !stopped() && !seek_pending() && !scrubbing());
+            ctl.wait_while(|| ctl.paused.load(Ordering::Relaxed) && !stopped() && !seek_pending() && !scrubbing() && ctl.steps.load(Ordering::Relaxed) == 0);
         } else {
             std::thread::sleep(next_look(player.now().unwrap_or(0.0), last.filter(|_| running), gap, f64::from(speed)));
         }

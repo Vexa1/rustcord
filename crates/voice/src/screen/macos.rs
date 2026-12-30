@@ -4,8 +4,8 @@
 //! and the encoder and the preview take it from there: the processor never touches a pixel,
 //! so neither RustCord's memory nor its processor time grows with the picture.
 use super::{
-    AudioChunk, Change, EncodedFrame, KEYFRAME_SECONDS, MAX_ENCODED_BYTES, NativeSource, PREVIEW_WIDTH,
-    PreviewPacer, Settings, Shared, SourceId, affordable_size, camera, encode_due, encode_yuv, on_beat,
+    AudioChunk, BACKGROUND_PREVIEW, Change, IN_FRONT, EncodedFrame, KEYFRAME_SECONDS, MAX_ENCODED_BYTES, NativeSource, PREVIEW_WIDTH,
+    PreviewPacer, Settings, Shared, SourceId, affordable_size, audio_macos, camera, encode_due, encode_yuv, on_beat,
     preview_size, software_rate_change,
 };
 use crate::{
@@ -286,8 +286,7 @@ impl Encoder {
 pub(super) fn run(
     shared: &Shared,
     send: &Sender<EncodedFrame>,
-    // macOS lets no application record what the others play.
-    _audio: Option<Sender<AudioChunk>>,
+    audio: Option<Sender<AudioChunk>>,
     changes: &Receiver<Change>,
 ) -> Result<(), &'static str> {
     const PATIENCE: Duration = Duration::from_secs(15);
@@ -309,6 +308,11 @@ pub(super) fn run(
         failed: AtomicBool::new(false),
     });
     let mut capture = Capturing::start(settings, stop)?;
+    let listen = |settings: Settings| {
+        let send = audio.as_ref().filter(|_| settings.audio)?;
+        audio_macos::Worker::start(send.clone(), ready.clone(), audio_epoch.clone())
+    };
+    let mut sound = listen(settings);
     let mut encoding: Option<Encoder> = None;
     let mut latest: Option<PixelBuffer> = None;
     let mut waiting_since = Some(Instant::now());
@@ -333,6 +337,12 @@ pub(super) fn run(
                 // What was shared before carries on; if even that fails, the share ends.
                 Err(_) => Capturing::start(settings, stop)?,
             };
+            // (The sound goes on as it was, unless it is what was switched.)
+            if settings.audio != sound.is_some() {
+                // (The old one ends first: there is one tap on the Mac's sound.)
+                drop(sound.take());
+                sound = listen(settings);
+            }
             // A new size or rate needs a new encoder, which starts with a key frame.
             audio_epoch.fetch_add(1, Ordering::AcqRel);
             preview.stats.set_size(settings.width as usize, settings.height as usize);
@@ -368,6 +378,7 @@ pub(super) fn run(
         };
         // (Shown as it is captured, in the graphics card's memory: as often as it is sent.)
         let shown_every = Duration::from_secs_f64(0.9 / f64::from(settings.fps));
+        let shown_every = if IN_FRONT.load(Ordering::Relaxed) { shown_every } else { shown_every.max(BACKGROUND_PREVIEW) };
         if preview_pacer.due(fresh, now, shown_every, preview_wanted) {
             let (width, height) = preview_size(settings.width as usize, settings.height as usize, PREVIEW_WIDTH);
             publisher.publish_surface(width, height, picture.clone())?;

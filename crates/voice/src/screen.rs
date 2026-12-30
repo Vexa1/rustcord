@@ -51,6 +51,9 @@ mod hardware;
 #[path = "screen/linux.rs"]
 mod linux;
 #[cfg(target_os = "macos")]
+#[path = "screen/audio_macos.rs"]
+mod audio_macos;
+#[cfg(target_os = "macos")]
 #[path = "screen/macos.rs"]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -86,6 +89,18 @@ const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(6
 /// It is read once a second while its pictures go to the window by themselves: the preview
 /// ends once nobody has read it for this long.
 const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Whether RustCord's window is the one in front.
+static IN_FRONT: AtomicBool = AtomicBool::new(true);
+/// How often your own stream's preview changes while another window is in front (the game or
+/// video being streamed, mostly): each picture is a whole new window for the graphics card,
+/// which the stream needs more.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BACKGROUND_PREVIEW: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub(crate) fn set_in_front(front: bool) {
+    IN_FRONT.store(front, Ordering::Relaxed);
+}
+
 /// Longest system-audio chunk accepted from the OS: 100 ms of 48 kHz stereo.
 pub(crate) const MAX_AUDIO_SAMPLES: usize = 4800 * 2;
 pub(crate) const MAX_SHARE_WIDTH: u32 = 3840;

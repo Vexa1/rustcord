@@ -304,6 +304,8 @@ fn paint_embed_bar(p: &egui::Painter, card: Rect, radius: f32, outline: f32, col
 
 /// The video player's menu while it is open: where, and since which pass.
 const VIDEO_MENU: &str = "video_menu";
+/// The pointer rests on a video this long before it is made ready to play.
+pub(super) const VIDEO_REST: std::time::Duration = std::time::Duration::from_millis(100);
 const VIDEO_SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 
 /// The speed after (or before) `speed`; the last one stays.
@@ -315,12 +317,42 @@ fn next_speed(speed: f32, faster: bool) -> f32 {
     }
 }
 
+/// How many pictures the wheel moved a video by this frame: one a notch, or so much of a
+/// trackpad's way (`id` keeps what is left over). Nothing else scrolls by it.
+fn wheel_pictures(ui: &Ui, id: egui::Id) -> i32 {
+    const TRACKPAD: f32 = 12.0;
+    let turned = ui.input_mut(|i| {
+        let turned: f32 = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => Some((delta.x + delta.y) / if *unit == egui::MouseWheelUnit::Point { TRACKPAD } else { 1.0 }),
+                _ => None,
+            })
+            .sum();
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+        i.raw_scroll_delta = egui::Vec2::ZERO;
+        turned
+    });
+    if turned == 0.0 {
+        return 0;
+    }
+    ui.data_mut(|d| {
+        let left = d.get_temp_mut_or_default::<f32>(id);
+        *left += turned;
+        let whole = left.trunc();
+        *left -= whole;
+        whole as i32
+    })
+}
+
 /// What the video player's menu picked.
 #[derive(Clone, Copy)]
 enum VideoAct {
     Speed(f32),
     Loop,
     Skip(f64),
+    Step(i32),
     Save(crate::video_export::Format),
     Still,
     Link,
@@ -699,6 +731,10 @@ impl RustCord {
         };
         let Some(p) = self.video_player.as_ref().filter(|p| p.url == url) else {
             centre_button(resp.hovered());
+            if resp.hovered() {
+                actions.push(UiAction::VideoAhead(url.to_string()));
+                ui.ctx().request_repaint_after(VIDEO_REST);
+            }
             if resp.clone().on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 actions.push(UiAction::VideoToggle(url.to_string()));
             }
@@ -731,6 +767,14 @@ impl RustCord {
             centre_button(false);
         }
         let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 32.0), rect.max);
+        // The wheel goes picture by picture: over the controls (over the video itself it
+        // scrolls the chat), and anywhere in full screen.
+        if ui.rect_contains_pointer(if p.fullscreen { rect } else { bar }) {
+            let pictures = wheel_pictures(ui, resp.id.with("wheel"));
+            if pictures != 0 {
+                actions.push(UiAction::VideoStep(pictures));
+            }
+        }
         // (From this box's own id: the same video can be on screen twice.)
         let id = resp.id.with("video_ctl");
         let seek_id = id.with("seek");
@@ -892,12 +936,20 @@ impl RustCord {
         let named = |s: f32| if s == 1.0 { crate::i18n::tr("Normal").to_string() } else { format!("{s}×") };
         let speeds = VIDEO_SPEEDS.iter().map(|&s| Row::Radio { label: named(s), sub: None, on: s == speed, act: VideoAct::Speed(s) }).collect();
         let formats = crate::video_export::Format::ALL.iter().map(|&f| item(None, f.label(), VideoAct::Save(f))).collect();
+        // (Twice an arrow key's: ten seconds, less in a short video.)
+        let far = p.arrow_step() * 2.0;
+        let skip = |label: &str, way: f64| {
+            let label = if far == 10.0 { crate::i18n::tr(&label.replace("{n}", "10")).to_string() } else { crate::i18n::trf(label, &[("n", &format!("{far:.1}"))]) };
+            Row::Item { glyph: None, label, sub: None, act: VideoAct::Skip(way * far), danger: false, enabled: true }
+        };
         let mut rows = vec![
             Row::Sub { glyph: None, label: crate::i18n::tr("Speed").into(), sub: Some(named(speed)), rows: speeds },
             Row::Check { glyph: None, label: crate::i18n::tr("Loop").into(), on: p.looped(), act: VideoAct::Loop },
             Row::Sep,
-            item(None, "Back 10 Seconds", VideoAct::Skip(-10.0)),
-            item(None, "Forward 10 Seconds", VideoAct::Skip(10.0)),
+            skip("Back {n} Seconds", -1.0),
+            skip("Forward {n} Seconds", 1.0),
+            item(None, "Previous Frame", VideoAct::Step(-1)),
+            item(None, "Next Frame", VideoAct::Step(1)),
             Row::Sep,
             Row::Sub { glyph: None, label: crate::i18n::tr("Save As").into(), sub: None, rows: formats },
         ];
@@ -906,13 +958,14 @@ impl RustCord {
         }
         rows.push(item(Some(icon::LINK), "Copy Link", VideoAct::Link));
         // (Up from the button: about as tall as its rows.)
-        let top = egui::pos2(at.x - 168.0, at.y - 316.0);
+        let top = egui::pos2(at.x - 168.0, at.y - 380.0);
         let (mut picked, mut rects) = (None, Vec::new());
         draw_menu_at(ctx, &self.theme, id.with("menu"), top, &rows, 0, &mut picked, &mut rects, egui::Order::Tooltip);
         match picked {
             Some(VideoAct::Speed(s)) => p.set_speed(s),
             Some(VideoAct::Loop) => p.set_looped(!p.looped()),
             Some(VideoAct::Skip(secs)) => p.skip(secs),
+            Some(VideoAct::Step(by)) => p.step(by),
             Some(VideoAct::Save(format)) => crate::video_export::save(ctx, &p.url, format),
             Some(VideoAct::Still) => {
                 if let Some((picture, secs)) = p.still() {
@@ -928,15 +981,15 @@ impl RustCord {
         let outside = ctx.cumulative_pass_nr() > opened + 1
             && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r| r.contains(p))));
         // (Skipping and looping leave it open, to go on.)
-        let done = picked.is_some_and(|a| !matches!(a, VideoAct::Skip(_) | VideoAct::Loop));
+        let done = picked.is_some_and(|a| !matches!(a, VideoAct::Skip(_) | VideoAct::Step(_) | VideoAct::Loop));
         if done || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.data_mut(|d| d.remove::<(egui::Pos2, u64)>(id));
         }
     }
 
     /// A video filling the window has the keyboard: Space or K plays and
-    /// pauses, the arrows (J and L) skip 5 (10) seconds or change the volume,
-    /// `,` and `.` go picture by picture while paused, `<` and `>` change the
+    /// pauses, the arrows skip by its length (J and L twice as far) or change the volume,
+    /// `,` and `.` go picture by picture, `<` and `>` change the
     /// speed, M mutes and F leaves. Before anything else sees the keys.
     pub fn video_keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key};
@@ -964,17 +1017,17 @@ impl RustCord {
         for (key, shift) in pressed {
             match (key, shift) {
                 (Key::Space | Key::K, _) => p.toggle(),
-                (Key::ArrowLeft, _) => p.skip(-5.0),
-                (Key::ArrowRight, _) => p.skip(5.0),
-                (Key::J, _) => p.skip(-10.0),
-                (Key::L, _) => p.skip(10.0),
+                (Key::ArrowLeft, _) => p.skip(-p.arrow_step()),
+                (Key::ArrowRight, _) => p.skip(p.arrow_step()),
+                (Key::J, _) => p.skip(-2.0 * p.arrow_step()),
+                (Key::L, _) => p.skip(2.0 * p.arrow_step()),
                 (Key::ArrowUp, _) => p.set_volume(p.volume + 0.05),
                 (Key::ArrowDown, _) => p.set_volume(p.volume - 0.05),
                 (Key::Home, _) => p.seek(0.0),
                 (Key::Comma, true) => p.set_speed(next_speed(p.speed(), false)),
                 (Key::Period, true) => p.set_speed(next_speed(p.speed(), true)),
-                (Key::Comma, false) if !p.state().playing => p.skip(-1.0 / 30.0),
-                (Key::Period, false) if !p.state().playing => p.skip(1.0 / 30.0),
+                (Key::Comma, false) => p.step(-1),
+                (Key::Period, false) => p.step(1),
                 (Key::M, _) => mute = true,
                 (Key::F, _) => p.fullscreen = false,
                 _ => {}

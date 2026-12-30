@@ -849,6 +849,12 @@ pub fn set_stream_audio_apps(apps: Option<Vec<String>>) {
     screen::set_audio_apps(apps);
 }
 
+/// Whether the application's window is the one in front: while it isn't, your own stream's
+/// preview changes less often (macOS), which leaves more to what is being streamed.
+pub fn set_in_front(front: bool) {
+    screen::set_in_front(front);
+}
+
 /// The applications chosen with [`set_stream_audio_apps`] (`None`: all of them).
 pub fn stream_audio_choice() -> Option<Vec<String>> {
     screen::chosen_audio_apps()

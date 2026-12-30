@@ -79,6 +79,9 @@ struct GlowWinitRunning<'app> {
     /// RustCord: when a video was last painted without the UI (see [`live`]).
     live: Option<Instant>,
 
+    /// RustCord: since when nothing of the window can be seen (macOS).
+    covered: Option<Instant>,
+
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
 }
@@ -87,6 +90,40 @@ struct GlowWinitRunning<'app> {
 /// the window's monitor's. A test aid: a test window on a 60 Hz screen can
 /// stand in for one on a faster screen.
 pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// RustCord: on macOS, a window that nothing of has been seen for this long (covered,
+/// minimized, on another desktop) gives its picture's memory back until it shows again: up to
+/// five times the window's size in pixels, most of what RustCord holds. (Not at once: going
+/// back and forth between two windows would make it anew each time.)
+const COVERED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// RustCord: it has been given back, and is made again by the next [`change_gl_context`].
+static WINDOW_LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// RustCord: gives the window's picture back. What shows until the first new one is `color`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn let_go_of_window(context: &glutin::context::PossiblyCurrentContext, window: &Window, [r, g, b, _]: [f32; 4]) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, msg_send_id, rc::Retained};
+    let glutin::context::PossiblyCurrentContext::Cgl(context) = context;
+    if context.make_current_surfaceless().is_err() {
+        return;
+    }
+    WINDOW_LET_GO.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Ok(raw_window_handle::RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let [r, g, b] = [r, g, b].map(f64::from);
+    // SAFETY: the window's own view, on the main thread, where windows are drawn; a view's
+    // window is an NSWindow or nil, which takes messages and does nothing.
+    unsafe {
+        let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+        let window: *mut AnyObject = msg_send![view, window];
+        let color: Retained<AnyObject> = msg_send_id![class!(NSColor), colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
+        if !window.is_null() {
+            let _: () = msg_send![window, setBackgroundColor: &*color];
+        }
+    }
+}
 
 /// RustCord: frames are paced to the display. The pointer's every move (500 or
 /// 1000 a second) would otherwise run the UI, where the display only shows a
@@ -454,6 +491,7 @@ impl<'app> GlowWinitApp<'app> {
             on_screen: Default::default(),
             pace: Default::default(),
             live: None,
+            covered: None,
             display: None,
         }))
     }
@@ -632,7 +670,8 @@ impl<'app> GlowWinitRunning<'app> {
 
         // RustCord: see [`Pace`].
         if let Some(pace) = self.pace.get(&viewport_id) {
-            if Instant::now() < pace.next && self.on_screen.contains_key(&viewport_id) {
+            let kept = self.on_screen.contains_key(&viewport_id) || WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed);
+            if Instant::now() < pace.next && kept {
                 return Ok(EventResult::RepaintAt(window_id, pace.next));
             }
         }
@@ -704,6 +743,8 @@ impl<'app> GlowWinitRunning<'app> {
             on_screen,
             pace,
             live: live_at,
+            #[cfg(target_os = "macos")]
+            covered,
             ..
         } = self;
         let playing = live_at.is_some_and(|at| at.elapsed().as_secs() < 1);
@@ -766,6 +807,13 @@ impl<'app> GlowWinitRunning<'app> {
         // Update shared textures without tessellating or swapping the
         // hidden root. Invalidate its cached frame for when it comes back.
         let hidden = has_child && !look.shown && on_screen.contains_key(&viewport_id);
+        #[cfg(target_os = "macos")]
+        let hidden = hidden || !has_child && viewport_id == ViewportId::ROOT && covered.is_some_and(|since| since.elapsed() >= COVERED_GRACE) && {
+            if let Some(context) = current_gl_context.as_ref().filter(|_| !WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed)) {
+                let_go_of_window(context, &window, clear_color);
+            }
+            WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed)
+        };
         if hidden {
             for (id, delta) in &textures_delta.set {
                 painter.set_texture(*id, delta);
@@ -1075,6 +1123,14 @@ impl<'app> GlowWinitRunning<'app> {
                 }
             }
 
+            // RustCord: see [`COVERED_GRACE`].
+            winit::event::WindowEvent::Occluded(covered) if cfg!(target_os = "macos") && viewport_id == Some(ViewportId::ROOT) => {
+                self.covered = covered.then(Instant::now);
+                if *covered {
+                    self.integration.egui_ctx.request_repaint_after(COVERED_GRACE + std::time::Duration::from_millis(50));
+                }
+            }
+
             winit::event::WindowEvent::CloseRequested => {
                 if viewport_id == Some(ViewportId::ROOT) && self.integration.should_close() {
                     log::debug!(
@@ -1156,6 +1212,14 @@ fn change_gl_context(
     gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
 ) {
     crate::profile_function!();
+
+    // RustCord: (glutin can't be asked what is current while nothing is.)
+    if WINDOW_LET_GO.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if let Some(context) = current_gl_context {
+            context.make_current(gl_surface).unwrap();
+            return;
+        }
+    }
 
     if !cfg!(target_os = "windows") {
         // According to https://github.com/emilk/egui/issues/4289

@@ -263,6 +263,15 @@ pub fn release_unused_memory() {
     unsafe {
         libc::malloc_trim(0);
     }
+    // macOS's own malloc (AppKit, Core Animation, AVFoundation) keeps what they free as well.
+    // SAFETY: only releases free memory, of every zone; any thread may call it.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
 }
 
 /// How much of RustCord is in RAM right now (its working set), in MB.

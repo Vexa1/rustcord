@@ -662,7 +662,7 @@ const NAV: &[(&str, &[Page])] = &[
         &[
             page(SettingsTab::Account, "Account", "account", &["Account Info", "Password & Security", "Account Status", "Family Centre"]),
             page(SettingsTab::DataPrivacy, "Data & Privacy", "privacy", &["How Discord Uses My Data", "Profile Privacy"]),
-            page(SettingsTab::Messaging, "Messaging Permissions", "messaging", &["Content Filters", "Spam Filters", "Direct Messages", "Friend Requests", "Connected Games", "Ignore & Block"]),
+            page(SettingsTab::Messaging, "Messaging Permissions", "messaging", &["Content Filters", "Spam Filters", "Direct Messages", "Friend Requests", "Connected Games", "Ignore & Block", "Nitro Features"]),
             page(SettingsTab::Notifications, "Notifications", "notifications", &["Overview", "Sounds", "Badges", "Email", "Advanced"]),
         ],
     ),
@@ -1983,6 +1983,23 @@ impl RustCord {
         }
         if !ignored.is_empty() {
             note(ui, t, "To stop ignoring someone, open their profile.");
+        }
+
+        // (The plugin page doesn't have it: it is part of RustCord.)
+        section(ui, t, 6, "Nitro Features");
+        note(ui, t, "Always on, without Nitro: every stream quality, and custom emoji and stickers anywhere (others see those as links).");
+        let id = rencord::plugins::fake_nitro::ID;
+        if let Some(i) = self.rencord.entries().iter().position(|e| e.meta.id == id) {
+            let mut changes = Vec::new();
+            let settings = &self.rencord.entries()[i].settings;
+            for def in settings.defs() {
+                if let Some(value) = setting_widget(ui, t, i, def, settings.get(def.key), &[]) {
+                    changes.push((def.key, value));
+                }
+            }
+            for (key, value) in changes {
+                self.rencord.set_setting(i, key, value);
+            }
         }
     }
 

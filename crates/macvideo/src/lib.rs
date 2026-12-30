@@ -17,5 +17,6 @@ pub mod export;
 mod pixel;
 pub mod player;
 pub mod screen;
+pub mod sound;
 
 pub use pixel::{Layout, Matrix, PixelBuffer, Planes};

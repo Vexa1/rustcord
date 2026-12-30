@@ -20,6 +20,7 @@ else
     set -- "${1:-target/aarch64-apple-darwin/release/rustcord}" "${2:-target/x86_64-apple-darwin/release/rustcord}"
 fi
 stage="dist/macos"
+identifier=$(sed -n '/CFBundleIdentifier/{n;s:.*<string>\(.*\)</string>.*:\1:p;}' packaging/macos/Info.plist)
 app="$stage/RustCord.app"
 
 rm -rf "$stage"
@@ -53,7 +54,10 @@ rm -rf "$iconset"
 # ID: the first start needs "Open Anyway", see the README. The helper inside
 # first, as a bundle's own code is signed before the bundle.
 codesign --force --sign - "$app/Contents/Frameworks/$helper"
-codesign --force --sign - "$app"
+# (macOS knows a program without a Developer ID by its exact bytes, so each
+# version would have to be allowed to record the screen, use the microphone
+# and so on again. Told to go by the identifier, it keeps what it was allowed.)
+codesign --force --sign - --requirements '=designated => identifier "'"$identifier"'"' "$app"
 
 ln -s /Applications "$stage/Applications"
 rm -f "dist/$name.dmg"

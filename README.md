@@ -224,7 +224,11 @@ A copy from a package manager is updated by the package manager instead of by Ru
 ### 🍎 macOS (experimental)
 
 One app for Apple Silicon and Intel Macs, macOS 10.15 (Catalina) or newer. On 10.15 it doesn't
-update itself, and WebM videos open in the browser. A Mac shares whole screens, without sound.
+update itself, and WebM videos open in the browser. A Mac shares whole screens. To share
+its sound too, install [BlackHole 2ch](https://existential.audio/blackhole/) once: macOS lets no
+program listen to the others by itself. While you stream, RustCord sends the Mac's sound to your
+speakers and to BlackHole, leaves its own sound (the call) out, and puts everything back
+afterwards. The volume keys don't work meanwhile, as with any macOS multi-output device.
 
 #### Step 1 — Install RustCord
 
@@ -251,10 +255,11 @@ xattr -dr com.apple.quarantine /Applications/RustCord.app
 
 #### Good to know
 
-- After an update macOS may ask whether RustCord can use its saved login in your Keychain:
-  **Always Allow**. It asks for the microphone in your first call.
-- **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Go Live
-  screen sharing, video attachments and desktop notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
+- Updates and new installers keep your settings and your login: both are in
+  `~/Library/Application Support/dev.RustCord.RustCord`. RustCord asks for the microphone in your
+  first call.
+- **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Desktop
+  notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
   macOS** (macOS asks for camera access the first time). The game overlay is new on macOS: turn it
   on in **Settings → Game Overlay**.
 - macOS support is still new, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
@@ -492,6 +497,10 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Discord's message menu and hover toolbar (hold Shift for its extra buttons and a Delete that
   doesn't ask), the red NEW line and the "new messages since…" bar
 - Inbox (Ctrl + I): Unreads, Mentions, Bookmarks, Reminders and Scheduled messages
+- Nitro features without Nitro, always on (from Vencord's FakeNitro): every Go Live resolution and
+  frame rate (Discord still sets the bitrate), and server emoji and stickers anywhere, sent as links
+  to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be). Such links are
+  drawn as the real thing; others see links. Settings → Messaging Permissions → Nitro Features
 - Videos play in the chat, at 0.25× to 3× speed, looped or picture by picture (Space, arrows, J / K / L,
   `,` / `.` and `<` / `>` in full screen), and save as they are, as a GIF or WAV, and on macOS also as
   MP4, a smaller MP4, MOV or M4A; text-file previews and sensitive-media filters
@@ -635,7 +644,6 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | NoPendingCount | NoPendingCount | No count badges for incoming friend requests and message requests (each can be kept). |
 | BetterGifPicker | BetterGifPicker | The GIF picker opens on your favourite GIFs instead of the trending page. |
 | ShowHiddenChannels | ShowHiddenChannels | Channels you can't see stay in the channel list with a lock; opening one shows a lock screen. Only what Discord already sent is used, nothing is fetched. |
-| FakeNitro | FakeNitro | Server emoji and stickers you can't use go out as links to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be faked), and such links are drawn as the real thing. Every Go Live resolution and frame rate can be picked; Discord still sets the bitrate. Others see links. |
 | CompressToFit | (none) | A file over your upload limit (10 MB without Nitro, more with Nitro or in a boosted server) is compressed on your PC to fit before it is sent, with a Cancel button: still pictures become JPEGs (transparent parts turn white) and, on Windows, videos become MP4s through Windows' own codecs. The file on disk stays as it is. |
 | OpenInApp | OpenInApp | Spotify, Steam and TIDAL links open in their apps when those are installed, each with its own switch. A middle click still opens the browser. |
 | StaffTag | (none) | A crown beside the names of a server's owner, administrators and moderators, and of a thread's or group's owner, in their role's colour; which, in the tooltip. |
@@ -789,8 +797,8 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   shown in an embedded browser (WebView2 on Windows, WebKitGTK on Linux, WebKit on macOS) and
   closed as soon as you're in. What the page asks of Discord's API, RustCord sends for it on
   its own connection, so the session token goes straight to RustCord and never to the page.
-  RustCord keeps it in Windows Credential Manager, your Linux desktop's keyring or the macOS
-  Keychain, and only ever sends it to discord.com.
+  RustCord keeps it in Windows Credential Manager, your Linux desktop's keyring or, on macOS, a
+  file only your user can read, encrypted for that Mac, and only ever sends it to discord.com.
 - **No telemetry:** RustCord sends none and doesn't call Discord's tracking endpoints.
 - **Blending in:** it presents itself to Discord as Discord's own web client, and paces its
   requests like it, because clients that stand out risk being flagged by Discord's anti-spam.
@@ -923,7 +931,8 @@ and no automation. It can't make guarantees, though.
 <summary><b>Is my token safe?</b></summary>
 
 You log in on Discord's own page. RustCord stores the token in Windows Credential Manager (on
-Linux, your desktop's keyring; on macOS, the Keychain), sends
+Linux, your desktop's keyring; on macOS, an encrypted file only
+your user can read), sends
 it only to discord.com, never writes it to its logs or cache, and has no server of its own that
 ever sees it.
 
