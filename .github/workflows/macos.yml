@@ -128,9 +128,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test
-        run: cargo test --locked -p discord -p macvideo -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
-
       - name: Test the sound device
         # Put where macOS's sound server looks for it, as RustCord does when asked to.
         run: |
@@ -143,6 +140,9 @@ jobs:
           sudo killall coreaudiod
           sleep 5
           cargo test --locked -p macvideo --lib -- --ignored --nocapture another_programs_sound
+
+      - name: Test
+        run: cargo test --locked -p discord -p macvideo -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
 
   package:
     needs: build

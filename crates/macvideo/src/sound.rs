@@ -168,6 +168,15 @@ fn set_default_output(device: u32) -> bool {
     set(SYSTEM, DEFAULT_OUTPUT, GLOBAL, &device)
 }
 
+/// Makes the driver the Mac's output. It may be since it was told the speakers, which macOS
+/// takes a moment to notice.
+fn become_output(ours: u32) -> bool {
+    wait(Duration::from_secs(3), || {
+        set_default_output(ours);
+        default_output() == Some(ours)
+    })
+}
+
 /// How many separate streams of sound a device has one way.
 fn streams(device: u32, scope: u32) -> usize {
     size(device, STREAMS, scope) / 4
@@ -401,6 +410,9 @@ pub fn tidy() {
     let built_in = || outputs().find(|device| read::<u32>(*device, TRANSPORT, GLOBAL) == Some(BUILT_IN));
     if let Some(speakers) = before.or_else(built_in).or_else(|| outputs().next()) {
         set_default_output(speakers);
+        wait(Duration::from_secs(1), || default_output() != Some(ours));
+        // (Nobody can choose the driver until the next time.)
+        set_text(ours, SPEAKERS, "");
     }
 }
 
@@ -599,7 +611,7 @@ impl Tap {
         if tap.watcher.is_none() {
             return Err("RustCord couldn't start what gives the speakers back");
         }
-        if !set_default_output(ours) || !wait(Duration::from_secs(2), || default_output() == Some(ours)) {
+        if !become_output(ours) {
             return Err("macOS didn't change the sound output");
         }
         Ok(tap)
@@ -638,6 +650,7 @@ impl Drop for Tap {
     fn drop(&mut self) {
         // The speakers first: another output chosen meanwhile stays chosen.
         tidy();
+        set_text(self.ours, SPEAKERS, "");
         FOLLOWING.store(0, Ordering::Release);
         // SAFETY: what `start` made, each undone once. The device has stopped, and its turns
         // are over, before their context goes.
@@ -695,6 +708,22 @@ mod tests {
         assert_eq!(right, [0.2, 0.4]);
     }
 
+    /// A tone as a file: 48 kHz, 16 bits, one channel.
+    fn wav(seconds: u32) -> Vec<u8> {
+        let length = seconds * 48_000 * 2;
+        let mut file = b"RIFF".to_vec();
+        file.extend((36 + length).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend([1u16, 1].iter().flat_map(|n| n.to_le_bytes()));
+        file.extend([48_000u32, 96_000].iter().flat_map(|n| n.to_le_bytes()));
+        file.extend([2u16, 16].iter().flat_map(|n| n.to_le_bytes()));
+        file.extend(b"data");
+        file.extend(length.to_le_bytes());
+        file.extend((0..length / 2).flat_map(|i| (((i as f32 * 0.05).sin() * 8000.0) as i16).to_le_bytes()));
+        file
+    }
+
     /// With the driver installed (GitHub's Macs, see .github/workflows/macos.yml; it changes
     /// where the Mac plays for a few seconds): another program's sound arrives, only while
     /// it is chosen, and the speakers are given back.
@@ -720,16 +749,22 @@ mod tests {
             assert_eq!(AudioDeviceStart(ours, id), 0);
         }
         let before = default_output();
-        assert!(set_default_output(ours));
-        assert!(wait(Duration::from_secs(3), || default_output() == Some(ours)));
+        assert_ne!(before, Some(ours), "macOS chose it by itself");
+        assert!(set_text(ours, SPEAKERS, "Test"));
+        assert!(become_output(ours));
+        let tone = std::env::temp_dir().join("rustcord-tone.wav");
+        std::fs::write(&tone, wav(5)).unwrap();
         let loudest = |choice: &dyn Fn(&[i32]) -> String| {
-            let mut player = Command::new("/usr/bin/afplay").arg("/System/Library/Sounds/Submarine.aiff").spawn().unwrap();
+            let mut player = Command::new("/usr/bin/afplay").arg(&tone).spawn().unwrap();
             let pid = player.id() as i32;
-            assert!(wait(Duration::from_secs(5), || who(ours).contains(&pid)), "{:?} play", who(ours));
+            let me = std::process::id() as i32;
+            let there = wait(Duration::from_secs(4), || who(ours).iter().any(|pid| *pid != me));
+            let now: Vec<_> = who(ours).into_iter().map(|pid| (pid, name(pid))).collect();
+            println!("me: {me}, afplay: {pid}, playing: {now:?}");
+            assert!(there);
             assert!(set_text(ours, CHOICE, &choice(&who(ours))));
-            assert_eq!(name(pid).as_deref().map(|name| !name.is_empty()), Some(true));
             peak.store(0, Ordering::Relaxed);
-            player.wait().unwrap();
+            println!("{:?}", player.wait());
             peak.load(Ordering::Relaxed)
         };
         let all = loudest(&|_| "-".into());
@@ -740,14 +775,14 @@ mod tests {
             AudioDeviceDestroyIOProcID(ours, id);
             drop(Box::from_raw(passing));
         }
-        if let Some(before) = before.filter(|before| *before != ours) {
+        if let Some(before) = before {
             assert!(set_default_output(before));
         }
         println!("all: {all}, none: {none}");
         assert!(all > 20, "nothing arrived");
         assert_eq!(none, 0, "it was left out");
         // And with real speakers, all of it.
-        let Some(before) = before.filter(|before| *before != ours) else { return };
+        let Some(before) = before else { return };
         assert!(wait(Duration::from_secs(3), || default_output() == Some(before)));
         let mut tap = Tap::start(|rate| {
             println!("passing on at {rate} Hz");

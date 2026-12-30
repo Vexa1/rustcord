@@ -231,14 +231,17 @@ fn ticks_per_frame() -> f64 {
     1e9 * f64::from(base[1]) / f64::from(base[0].max(1)) / f64::from(RATE.load(Ordering::Relaxed))
 }
 
-fn changed(object: u32, selectors: &[u32]) {
+fn told(object: u32, changed: &[Address]) {
     let host = HOST.load(Ordering::Acquire);
-    if host.is_null() {
-        return;
+    if !host.is_null() {
+        // SAFETY: the server's functions, valid as long as the plug-in.
+        unsafe { ((*host).changed)(host, object, changed.len() as u32, changed.as_ptr()) };
     }
+}
+
+fn changed(object: u32, selectors: &[u32]) {
     let list: Vec<Address> = selectors.iter().map(|selector| Address { selector: *selector, scope: GLOBAL, element: 0 }).collect();
-    // SAFETY: the server's functions, valid as long as the plug-in.
-    unsafe { ((*host).changed)(host, object, list.len() as u32, list.as_ptr()) };
+    told(object, &list);
 }
 
 /// A property's value.
@@ -359,8 +362,10 @@ fn property(object: u32, address: Address, qualifier: Option<&str>, asked: Optio
         (DEVICE, b"clkd") => number(0),
         (DEVICE, b"livn") => number(1),
         (DEVICE, b"goin") => number(u32::from(*RUNNING.lock().unwrap_or_else(|e| e.into_inner()) > 0)),
-        // The Mac's output, when RustCord asks. Never its microphone, nor where alerts go.
-        (DEVICE, b"dflt") => number(u32::from(address.scope != INPUT)),
+        // The Mac's output, but only while RustCord passes the sound on (it has said to where):
+        // chosen at any other time, by hand or by macOS, it would be silence. Never its
+        // microphone, nor where alerts go.
+        (DEVICE, b"dflt") => number(u32::from(address.scope != INPUT && !REAL_SPEAKERS.lock().unwrap_or_else(|e| e.into_inner()).is_empty())),
         (DEVICE, b"sflt" | b"ltnc" | b"saft" | b"hidn") => number(0),
         (DEVICE, b"stm#") => Some(Numbers(streams)),
         (DEVICE, b"ctrl") => Some(Numbers(controls.to_vec())),
@@ -586,6 +591,8 @@ extern "C" fn set(_: This, object: u32, _: i32, address: *const Address, _: u32,
             let Some(text) = read_string(data.cast::<Ref>().read_unaligned()) else { return BAD_VALUE };
             if selector == SPEAKERS {
                 *REAL_SPEAKERS.lock().unwrap_or_else(|e| e.into_inner()) = text;
+                let address = Address { selector: code(b"dflt"), scope: OUTPUT, element: 0 };
+                told(DEVICE, &[address]);
             } else {
                 let Some(choice) = Choice::parse(&text) else { return BAD_VALUE };
                 MIX.choose(choice);
