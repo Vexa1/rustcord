@@ -6,26 +6,37 @@
 #   cargo build --release -p rustcord -p nowplaying-mac-helper --target x86_64-apple-darwin
 # or give the two programs: package.sh <arm64 rustcord> <x86_64 rustcord>. The
 # Now Playing helper (libnowplaying_mac_helper.dylib) is taken from next to each.
+# "package.sh --intel <x86_64 rustcord>" makes one for Intel Macs alone, a
+# smaller file: RustCord-<version>-macos10.15-intel.dmg.
 set -eu
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-arm=${1:-target/aarch64-apple-darwin/release/rustcord}
-intel=${2:-target/x86_64-apple-darwin/release/rustcord}
 helper=libnowplaying_mac_helper.dylib
-name="RustCord-$version-macos-universal"
+if [ "${1:-}" = "--intel" ]; then
+    name="RustCord-$version-macos10.15-intel"
+    set -- "${2:-target/x86_64-apple-darwin/release/rustcord}"
+else
+    name="RustCord-$version-macos-universal"
+    set -- "${1:-target/aarch64-apple-darwin/release/rustcord}" "${2:-target/x86_64-apple-darwin/release/rustcord}"
+fi
 stage="dist/macos"
 app="$stage/RustCord.app"
 
 rm -rf "$stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
-lipo -create -output "$app/Contents/MacOS/rustcord" "$arm" "$intel"
+lipo -create -output "$app/Contents/MacOS/rustcord" "$@"
 chmod 755 "$app/Contents/MacOS/rustcord"
 # What reads macOS's Now Playing for RustCord: Apple's /usr/bin/perl loads it
 # (see crates/nowplaying-mac-helper).
-lipo -create -output "$app/Contents/Frameworks/$helper" "$(dirname "$arm")/$helper" "$(dirname "$intel")/$helper"
+for program in "$@"; do
+    set -- "$@" "$(dirname "$program")/$helper"
+    shift
+done
+lipo -create -output "$app/Contents/Frameworks/$helper" "$@"
 chmod 755 "$app/Contents/Frameworks/$helper"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+sh packaging/macos/fonts.sh "$app/Contents/Resources/Fonts"
 
 # The icon in the sizes the Finder and the Dock ask for, up to the 256 px
 # picture there is.

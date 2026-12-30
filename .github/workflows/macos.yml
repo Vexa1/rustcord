@@ -50,8 +50,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
-  # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike.
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike
+  # (on Apple Silicon that is 11.0).
+  MACOSX_DEPLOYMENT_TARGET: "10.15"
 
 # Everything runs on Intel machines, which build for both. GitHub often has no Apple
 # Silicon one free: 22 of 140 jobs never got one between 2026-12-17 and 2026-12-24, and
@@ -127,7 +128,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
-        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit
+        run: cargo test --locked -p discord -p macvideo -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
 
   package:
     needs: build

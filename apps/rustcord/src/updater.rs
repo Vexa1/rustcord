@@ -383,6 +383,11 @@ impl Install {
     /// in a folder it can write to.
     #[cfg(target_os = "macos")]
     fn find(_pretend: bool) -> Option<Self> {
+        // (The published RustCord.app asks for macOS 11: on 10.15 it wouldn't open any more.)
+        let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        if version.majorVersion < 11 {
+            return None;
+        }
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
         let macos = exe.parent()?;
         let app = macos.parent()?.parent()?;

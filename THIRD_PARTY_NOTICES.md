@@ -343,6 +343,9 @@ client uses from discord.com when it first starts, and keeps them on the user's 
 Copyright 2021 The Hanken Grotesk Project Authors (https://github.com/marcologous/hanken-grotesk),
 scaled and spaced for RustCord by the `build.py` beside it.
 
+RustCord.app for macOS also holds Google's Noto fonts (`packaging/macos/fonts.txt`), unchanged:
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts), without a Reserved Font Name.
+
 `apps/rustcord/fonts/dns/` holds the display-name fonts, renamed builds made for Discord:
 
 | File | Copyright |

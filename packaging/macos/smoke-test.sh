@@ -5,7 +5,7 @@
 # Run on a Mac from the repository root, after package.sh.
 set -eu
 
-dmg=$(ls dist/RustCord-*-macos-universal.dmg | head -n 1)
+dmg=$(ls dist/RustCord-*-macos*.dmg | head -n 1)
 out=dist/smoke
 mount=$(mktemp -d)
 mkdir -p "$out"
