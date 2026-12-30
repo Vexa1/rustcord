@@ -211,24 +211,31 @@ pub fn driver() -> Driver {
     if carried > version(&Path::new(DRIVERS).join(DRIVER)) { Driver::Old } else { Driver::Ready }
 }
 
-/// Runs a line for the shell as the administrator: macOS asks for the password in its own
-/// window. `names` are its `$1`, `$2`, never part of the line itself.
-fn as_administrator(line: &str, names: &[&str], why: &str) -> Result<(), String> {
-    // (AppleScript quotes each name for the shell.)
-    let script = "on run argv
-set given to \"\"
+/// Runs a line for the shell, `how` as AppleScript says it ("with administrator privileges").
+/// `names` are the line's `$1`, `$2`, never part of it.
+fn shell(line: &str, names: &[&str], how: &str, why: &str) -> Result<String, String> {
+    // (AppleScript quotes each name for the shell. The line is an argument too.)
+    let script = format!(
+        "on run argv
+set quotedNames to \"\"
 repeat with i from 3 to count of argv
-set given to given & \" \" & quoted form of item i of argv
+set quotedNames to quotedNames & \" \" & quoted form of item i of argv
 end repeat
-do shell script \"/bin/sh -c \" & quoted form of item 1 of argv & \" sh\" & given with prompt (item 2 of argv) with administrator privileges
-end run";
-    let done = Command::new("/usr/bin/osascript").args(["-e", script, line, why]).args(names).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+do shell script \"/bin/sh -c \" & quoted form of item 1 of argv & \" sh\" & quotedNames with prompt (item 2 of argv) {how}
+end run"
+    );
+    let done = Command::new("/usr/bin/osascript").args(["-e", &script, line, why]).args(names).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if done.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&done.stdout).trim().to_owned());
     }
     let said = String::from_utf8_lossy(&done.stderr);
     // (-128: Cancel was pressed.)
     Err(if said.contains("-128") { String::new() } else { said.trim().to_owned() })
+}
+
+/// As the administrator: macOS asks for the password in its own window.
+fn as_administrator(line: &str, names: &[&str], why: &str) -> Result<(), String> {
+    shell(line, names, "with administrator privileges", why).map(drop)
 }
 
 fn wait(limit: Duration, mut until: impl FnMut() -> bool) -> bool {
@@ -699,6 +706,12 @@ mod tests {
         let mine = name(std::process::id() as i32);
         println!("this program works for {mine:?}");
         assert!(mine.is_some());
+    }
+
+    #[test]
+    fn names_reach_the_shell_whole() {
+        let line = "printf '%s|' \"$1\" \"$2\"";
+        assert_eq!(shell(line, &["/A b/it's \"$HOME\"", "RustCord Sound.driver"], "", "Why"), Ok("/A b/it's \"$HOME\"|RustCord Sound.driver|".into()));
     }
 
     #[test]
