@@ -63,6 +63,7 @@ pub mod stage;
 pub mod gate;
 pub mod super_reactions;
 pub mod switcher;
+pub mod universal;
 mod game_mode;
 mod system_lines;
 pub mod emoji_popout;
@@ -242,11 +243,11 @@ impl RustCord {
                 let mut open_inbox = None;
                 if main {
                     x -= 8.0;
-                    for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1)] {
+                    for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1), (icon::SEARCH, "Search Everywhere", 2)] {
                         let r = Rect::from_center_size(pos2(x - 14.0, bar.center().y), vec2(28.0, 24.0));
                         x -= 32.0;
                         let b = ui.interact(r, egui::Id::new(("title_tool", which)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let active = which == 1 && self.inbox.is_some();
+                        let active = (which == 1 && self.inbox.is_some()) || (which == 2 && self.universal.is_some());
                         if b.hovered() || active {
                             ui.painter().rect_filled(r, 4.0, t.bg_hover);
                         }
@@ -257,6 +258,8 @@ impl RustCord {
                         if b.on_hover_text(crate::i18n::tr(tip)).clicked() {
                             if which == 0 {
                                 ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com"));
+                            } else if which == 2 {
+                                self.toggle_universal(ctx);
                             } else {
                                 open_inbox = Some(pos2(r.right(), bar.bottom() + 4.0));
                             }
@@ -345,9 +348,7 @@ impl RustCord {
                         } else if u == "discover:" {
                             egui::Image::new(add_server::tinted_svg("title-discover", add_server::RAIL_DISCOVER, t.interactive_normal)).paint_at(ui, r);
                         } else if u == "logo:" {
-                            let c = t.interactive_normal;
-                            let rgb = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
-                            egui::Image::new(brand_icons::discord_logo(rgb)).paint_at(ui, r);
+                            egui::Image::from_bytes("bytes://rustcord-mark.svg", home_button::LOGO).tint(t.interactive_normal).paint_at(ui, r);
                         } else {
                             egui::Image::new(u).rounding(4.0).paint_at(ui, r);
                         }
@@ -391,6 +392,8 @@ impl RustCord {
         if self.folders_last_guild != self.current_guild {
             self.better_folders_switched();
         }
+        self.video_keys(ctx);
+        self.viewer_keys(ctx);
         self.applications_tick();
         self.onboarding_tick();
         // The popout can receive a frame for every video frame. Keep the
@@ -730,6 +733,7 @@ impl RustCord {
         self.custom_status_dialog_ui(ctx);
         self.reactions_dialog_ui(ctx);
         self.switcher_ui(ctx);
+        self.universal_ui(ctx);
         self.tag_popout_ui(ctx);
         self.tag_adopt_ui(ctx);
         self.sticker_popout_ui(ctx);
@@ -748,6 +752,7 @@ impl RustCord {
             self.camera_confirm_ui(ctx);
         }
         self.video_fullscreen_ui(ctx);
+        self.video_menu_ui(ctx);
         self.fake_incoming_ui(ctx);
         self.drop_overlay(ctx);
         self.handle_dropped_files(ctx);

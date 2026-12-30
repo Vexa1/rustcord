@@ -416,6 +416,8 @@ pub struct RustCord {
     pub manage_accounts: Option<crate::ui::switch_accounts::ManageAccounts>,
     /// Quick switcher ("Find or start a conversation").
     pub switcher: Option<crate::ui::switcher::Switcher>,
+    /// Search Everywhere, while it's open.
+    pub universal: Option<crate::ui::universal::Universal>,
     /// Channels opened lately, newest first (the quick switcher's "Previous
     /// Channels").
     pub channel_history: Vec<Id>,
@@ -1067,6 +1069,7 @@ impl RustCord {
             adding_account: false,
             manage_accounts: None,
             switcher: None,
+            universal: None,
             login_view: None,
             captcha: None,
             login_opened_at: None,
@@ -1848,6 +1851,7 @@ impl RustCord {
         self.account_menu = None;
         self.manage_accounts = None;
         self.switcher = None;
+        self.universal = None;
         self.friend_menu = None;
         self.dm_menu = None;
         self.group_invite = None;
@@ -2106,6 +2110,11 @@ impl RustCord {
                 self.backend.send(Command::Logout { done: None });
                 self.login_ended("http: Discord refused the session's login");
             }
+            Event::WarmMessages { channel, list } => {
+                if self.store.channels.contains_key(&channel) {
+                    self.store.warm_messages(channel, list);
+                }
+            }
             Event::CachedMessages { channel, list } => {
                 let mut applied = false;
                 if let Some(list) = list {
@@ -2311,6 +2320,7 @@ impl RustCord {
                     self.ask_listed_scans(&listed);
                 }
             }
+            Event::SearchedPlace { run, place, offset, result } => self.universal_found(run, place, offset, result),
             Event::Info(text) => self.toast(text, false),
             Event::GroupLeft(channel) => self.remove_channel_and_navigate(channel, None),
             Event::Apps(apps) => {
@@ -2629,6 +2639,7 @@ impl RustCord {
                     crate::diagnostics::ms_since_start()
                 );
                 self.restore_ready_nav(true);
+                self.warm_recent();
             }
         }
     }
@@ -2707,6 +2718,7 @@ impl RustCord {
                 if let (false, Some(account)) = (self.demo, self.account) {
                     crate::cache::save_ready(account, d);
                 }
+                self.warm_recent();
                 self.trim_once_settled(300);
                 self.trim_once_settled(1500);
             }
@@ -3199,6 +3211,19 @@ impl RustCord {
         if guild == Some(FAVORITES) {
             self.prune_favorite_threads();
         }
+        let channel = self.landing_channel(guild);
+        if guild.is_none() && channel.is_none() {
+            // Home opens on the Friends page, like Discord.
+            self.select_channel(None);
+            self.friends_open = true;
+            return;
+        }
+        self.select_channel(channel);
+    }
+
+    /// The channel a server (or Home, or Favourites) opens on: the last one
+    /// you had open there, or a server's first.
+    pub fn landing_channel(&self, guild: Option<Id>) -> Option<Id> {
         // (One you can see, and not a kind the channel list leaves out, e.g.
         // the server hub; and still in this server.)
         let remembered = self
@@ -3206,14 +3231,7 @@ impl RustCord {
             .get(&guild)
             .copied()
             .filter(|c| self.store.can_open_unasked(*c) && self.store.channels.get(c).is_some_and(|ch| guild == Some(FAVORITES) || ch.guild_id == guild));
-        if guild.is_none() && remembered.is_none() {
-            // Home opens on the Friends page, like Discord.
-            self.select_channel(None);
-            self.friends_open = true;
-            return;
-        }
-        let channel = remembered.or_else(|| self.store.first_text_channel(guild));
-        self.select_channel(channel);
+        remembered.or_else(|| guild.and_then(|_| self.store.first_text_channel(guild)))
     }
 
     fn restore_ready_nav(&mut self, cached: bool) {
@@ -6309,6 +6327,7 @@ impl eframe::App for RustCord {
         dev_input(ctx, raw);
         crate::ui::scroll::note_input(ctx, raw);
         self.autoscroll.filter(ctx, raw, !crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON));
+        crate::ui::scroll::quicken(ctx, raw);
     }
 
     /// What shows where nothing is drawn: the system's backdrop when the

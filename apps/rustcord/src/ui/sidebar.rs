@@ -344,8 +344,8 @@ struct IconArgs<'a> {
     voice: bool,
 }
 
-/// Discord's grey tile behind Favourites and icon-less servers (Home has its own, see `home_button.rs`).
-fn rail_tile() -> Color32 {
+/// Discord's grey tile behind Favourites and icon-less servers, and behind Home.
+pub(super) fn rail_tile() -> Color32 {
     crate::style::rgba(150, 150, 160, 51)
 }
 
@@ -1079,6 +1079,7 @@ impl RustCord {
     pub fn guild_bar(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let mut clicked: Option<Option<Id>> = None;
+        let mut hovered: Option<Id> = None;
         let mut toggle_folder: Option<u64> = None;
         let mut open_dm: Option<Id> = None;
         let mut add_server = false;
@@ -1316,6 +1317,9 @@ impl RustCord {
                             let counts = if r.hovered() && tip_counts { guild_counts_for_tip(&self.store, *g) } else { None };
                             let details = if r.hovered() && tip_details { server_details(&self.store, *g) } else { Vec::new() };
                             let r = if dragging { r } else { rail_tip_rows(r, &t, &gname, &rows, counts, &details) };
+                            if r.hovered() && !dragging {
+                                hovered = Some(*g);
+                            }
                             if r.clicked() {
                                 clicked = Some(Some(*g));
                             }
@@ -1383,6 +1387,9 @@ impl RustCord {
                             let counts = if r.hovered() && tip_counts { guild_counts_for_tip(&self.store, *g) } else { None };
                             let details = if r.hovered() && tip_details { server_details(&self.store, *g) } else { Vec::new() };
                             let r = if dragging { r } else { rail_tip_rows(r, &t, &gname, &rows, counts, &details) };
+                            if r.hovered() && !dragging {
+                                hovered = Some(*g);
+                            }
                             if r.clicked() {
                                 clicked = Some(Some(*g));
                             }
@@ -1514,6 +1521,9 @@ impl RustCord {
         if let Some((dm, at)) = dm_menu_at {
             self.open_dm_menu(dm, at);
         }
+        if let Some(g) = hovered {
+            self.hover_prefetch_guild(g);
+        }
         if let Some(dm) = open_dm {
             self.select_guild(None);
             self.select_channel(Some(dm));
@@ -1536,6 +1546,7 @@ impl RustCord {
     pub fn folder_bar(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let mut clicked: Option<Option<Id>> = None;
+        let mut hovered: Option<Id> = None;
         let mut toggle_folder: Option<u64> = None;
         let mut guild_menu_at: Option<(Id, egui::Pos2)> = None;
         // Its servers drag like the rail's (see `rail_drag_ui`): out of the
@@ -1628,6 +1639,9 @@ impl RustCord {
                         let counts = if r.hovered() && tip_counts { guild_counts_for_tip(&self.store, *g) } else { None };
                         let details = if r.hovered() && tip_details { server_details(&self.store, *g) } else { Vec::new() };
                         let r = if dragging { r } else { rail_tip_rows(r, &t, &gname, &rows, counts, &details) };
+                        if r.hovered() && !dragging {
+                            hovered = Some(*g);
+                        }
                         if r.clicked() {
                             clicked = Some(Some(*g));
                         }
@@ -2719,7 +2733,7 @@ impl RustCord {
                                 }
                                 if resp.clicked() {
                                     if let Some(u) = user.cloned() {
-                                        voice_profile = Some((u, resp.interact_pointer_pos().unwrap_or(av.center())));
+                                        voice_profile = Some((u, super::profile::beside(av)));
                                     }
                                 }
                                 x += 28.0;
@@ -2833,7 +2847,7 @@ impl RustCord {
                             if vresp.clicked() && watch.is_none() {
                                 // (A streamer too: Watch Stream is on their card.)
                                 if let Some(u) = user {
-                                    voice_profile = Some((u, vresp.interact_pointer_pos().unwrap_or(row.center())));
+                                    voice_profile = Some((u, super::profile::beside(row)));
                                 }
                             }
                         }
@@ -2866,7 +2880,7 @@ impl RustCord {
         if let Some((u, at)) = voice_profile {
             // (Their profile opens where a streamer's card is.)
             self.golive_ui.card = None;
-            self.open_profile(u, Some(gid), at + vec2(16.0, -40.0));
+            self.click_profile(u, Some(gid), at);
         }
         if let Some((uid, channel, at)) = voice_menu {
             self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid, channel), Rect::from_min_size(at, vec2(1.0, 1.0)));

@@ -1218,10 +1218,11 @@ fn wheel_points_per_notch() -> f32 {
     53.0
 }
 
-/// macOS: Chromium's 40 px per notch of a mouse without precise scrolling.
+/// macOS: half as far again as Chromium's 40 px per notch of a mouse without
+/// precise scrolling (macOS counts a slow turn as a tenth of a notch).
 #[cfg(target_os = "macos")]
 fn wheel_points_per_notch() -> f32 {
-    40.0
+    60.0
 }
 
 /// Prefer the system UI font where available, and add symbol/emoji

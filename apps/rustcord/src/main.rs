@@ -48,6 +48,8 @@ mod captcha_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;
+mod stretch;
+mod video_export;
 mod video_player;
 mod net_images;
 mod overlay;
@@ -97,7 +99,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: memprof::Prof = memprof::Prof;
 
-/// Window / taskbar icon: the blurple "R" (the .exe gets it from rustcord.rc).
+/// Window / taskbar icon: the crab that's a chat bubble (the .exe gets it from rustcord.rc).
 #[cfg(not(target_os = "macos"))]
 fn app_icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../assets/icon-256.png")) {

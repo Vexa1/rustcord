@@ -12,6 +12,7 @@ mod cf;
 pub mod clip;
 pub mod decode;
 pub mod encode;
+pub mod export;
 mod pixel;
 pub mod player;
 pub mod screen;

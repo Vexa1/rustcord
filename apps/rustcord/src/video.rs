@@ -1098,8 +1098,14 @@ fn mac_read_frames<T>(bytes: &[u8], scale: &dyn Fn(&FrameRows) -> T, on_frame: &
     }
     let file = Temp(std::env::temp_dir().join(format!("rustcord-{:016x}.mp4", rand::random::<u64>())));
     std::fs::write(&file.0, bytes).map_err(|e| e.to_string())?;
+    mac_file_frames(&file.0, scale, on_frame)
+}
+
+/// [`mp4_frames`] of a file on disk.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_file_frames<T>(path: &std::path::Path, scale: &dyn Fn(&FrameRows) -> T, on_frame: &mut dyn FnMut(i64, T) -> bool) -> Result<(), String> {
     let mut unreadable = None;
-    let any = macvideo::clip::pictures(&file.0, |picture, at| {
+    let any = macvideo::clip::pictures(path, |picture, at| {
         let size = [picture.width(), picture.height()];
         let img = picture.read(|planes| {
             let row = |y: usize, out: &mut [u8]| {
@@ -2494,7 +2500,7 @@ pub fn fit_within(frame: &FrameRows, max_w: usize, max_h: usize) -> ColorImage {
 }
 
 /// [`fit_within`], for a picture shown once: its bytes go to the graphics card as they are.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn fit_video(frame: &FrameRows, max_w: usize, max_h: usize) -> eframe::egui::epaint::VideoImage {
     let (size, rgba) = match shrunk_size(frame.size, max_w, max_h) {
         Some(to) => (to, shrink_rows(frame.size, to, frame.row)),

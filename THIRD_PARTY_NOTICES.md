@@ -329,7 +329,8 @@ is granted here:
 - `apps/rustcord/assets/call/`, `keyboard-combos/`, `sensitive/` and `standing/`: Discord's
   interface icons and artwork.
 
-RustCord's own logo (`apps/rustcord/assets/rustcord.*`, `icon-256.png`) is under RustCord's
+RustCord's own logo (`apps/rustcord/assets/rustcord*`, `icon-256.png`,
+`packaging/macos/icon.png`) is under RustCord's
 licence. Emoji images and Discord's notification sounds are not in the repository: they are
 loaded from jsDelivr and discord.com when needed. Neither are the fonts gg sans (Discord),
 Ginto Nord (Dinamo) and Pricedown (Typodermic): RustCord downloads the files Discord's web

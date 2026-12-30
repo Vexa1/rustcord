@@ -492,7 +492,13 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Discord's message menu and hover toolbar (hold Shift for its extra buttons and a Delete that
   doesn't ask), the red NEW line and the "new messages since…" bar
 - Inbox (Ctrl + I): Unreads, Mentions, Bookmarks, Reminders and Scheduled messages
-- Videos play in the chat; Discord's media viewer, text-file previews and sensitive-media filters
+- Videos play in the chat, at 0.25× to 3× speed, looped or picture by picture (Space, arrows, J / K / L,
+  `,` / `.` and `<` / `>` in full screen), and save as they are, as a GIF or WAV, and on macOS also as
+  MP4, a smaller MP4, MOV or M4A; text-file previews and sensitive-media filters
+- Discord's media viewer, with zoom: the wheel or a pinch zooms where the pointer is, dragging a box
+  zooms to that part, and pictures can be turned and mirrored
+- Search Everywhere (Ctrl/⌘ + Shift + F, or the magnifier in the title bar): messages, channels, people
+  and servers at once, in the servers, channels (right-click a server) and DMs you pick
 - Search with Discord's Filters window, sort, history and DM search; keyboard navigation of
   messages (Tab in the message box) and Discord's shortcuts (Ctrl + / lists them)
 - Forum channels, threads and the Threads list

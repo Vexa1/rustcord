@@ -116,6 +116,8 @@ pub enum UiAction {
     /// The video's volume slider moved (`done`: let go, so it's saved).
     VideoVolume { volume: f32, done: bool },
     VideoFullscreen,
+    /// The player's settings menu (speed, saving...), its bottom right at `pos`.
+    VideoMenu(Pos2),
     /// Open the provider's player (YouTube, Spotify…) over an embed.
     PlayEmbed { key: crate::embed_view::Key, channel: Id, src: String, bg: Color32 },
     /// The ✕ beside an embed: remove all embeds from the message.
@@ -2514,6 +2516,7 @@ impl RustCord {
                     self.save_prefs();
                 }
             }
+            UiAction::VideoMenu(at) => self.toggle_video_menu(at),
             UiAction::VideoFullscreen => {
                 if let Some(p) = &mut self.video_player {
                     p.fullscreen = !p.fullscreen;
@@ -2586,12 +2589,7 @@ impl RustCord {
             UiAction::OpenPicker { channel, msg, pos } => self.open_emoji_picker(PickerTarget::React { channel, msg }, pos),
             UiAction::MemberMenu { guild, user, pos } => self.open_member_menu(guild, *user, pos),
             UiAction::OpenProfile { user, guild, pos } => {
-                // Clicking the same person again closes it, like Discord.
-                if self.profile.as_ref().is_some_and(|p| p.user.id == user.id) {
-                    self.profile = None;
-                } else {
-                    self.open_profile(*user, guild, pos);
-                }
+                self.click_profile(*user, guild, pos);
             }
             UiAction::OpenFullProfile { user, tab } => self.open_full_profile_on(*user, None, tab),
             UiAction::View(v) => self.viewer = Some(v.into()),
@@ -3250,7 +3248,9 @@ impl RustCord {
                 if cached_w != width {
                     heights.clear();
                 }
-                let near = viewport.expand2(vec2(0.0, 600.0));
+                // (Close by, as rows laid out unseen cost as much as seen ones on
+                // every frame of a scroll.)
+                let near = viewport.expand2(vec2(0.0, 200.0));
                 // While the view moves, pictures one more view past that in its
                 // direction start decoding (in the background, no layout), so
                 // they're ready when they arrive; their files were already
@@ -3261,8 +3261,8 @@ impl RustCord {
                 let picture_w_id = egui::Id::new(("message_picture_w", ch.0));
                 let picture_w = ui.data(|d| d.get_temp::<f32>(picture_w_id));
                 let ahead = match (last_top, picture_w) {
-                    (Some(was), Some(_)) if viewport.top() > was + 0.5 => Some(near.bottom()..near.bottom() + viewport.height()),
-                    (Some(was), Some(_)) if viewport.top() < was - 0.5 => Some(near.top() - viewport.height()..near.top()),
+                    (Some(was), Some(_)) if viewport.top() > was + 0.5 => Some(near.bottom()..near.bottom() + viewport.height() + 400.0),
+                    (Some(was), Some(_)) if viewport.top() < was - 0.5 => Some(near.top() - viewport.height() - 400.0..near.top()),
                     _ => None,
                 };
                 ui.add_space(8.0);
@@ -4967,8 +4967,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(resp.rect) });
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5182,8 +5181,7 @@ impl RustCord {
                         let name = super::role_style::label(ui, label, Some(false), gradient, gradient.is_some() && message_hovered(ui, m.id))
                             .on_hover_cursor(CursorIcon::PointingHand);
                         if name.clicked() {
-                            let at = name.interact_pointer_pos().unwrap_or(name.rect.right_top());
-                            actions.push(UiAction::OpenProfile { user: Box::new(r.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(r.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(name.rect) });
                         }
                         if let Some((tag, badge)) = r.author.server_tag() {
                             if let (Some(pos), Some(guild)) = (self.tag_chip(ui, &tag, badge), r.author.server_tag_guild()) {
@@ -5261,8 +5259,7 @@ impl RustCord {
                             let label = Label::new(RichText::new(&shown).font(crate::style::medium(14.0)).color(name_color.gamma_multiply(0.64))).selectable(false).sense(Sense::click());
                             let r = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
                             if r.clicked() {
-                                let at = r.interact_pointer_pos().unwrap_or(r.rect.right_top());
-                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: at + vec2(12.0, -40.0) });
+                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: super::profile::beside(r.rect) });
                             }
                         }
                         Ok(_) => {
@@ -5307,8 +5304,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(resp.rect) });
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5738,8 +5734,7 @@ impl RustCord {
                                 ui.painter().hline(name.rect.x_range(), y, Stroke::new(1.0_f32, self.name_color(m)));
                             }
                             if name.clicked() && m.kind != 24 {
-                                let at = name.interact_pointer_pos().unwrap_or(name.rect.left_bottom());
-                                actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                                actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(name.rect) });
                             }
                             ui.label(RichText::new(rest).size(text_px()).color(t.text_muted));
                         }
@@ -6606,7 +6601,7 @@ impl RustCord {
                         let user = m.mentions.iter().find(|u| u.id == *user_id).or_else(|| self.store.users.get(user_id));
                         // Discord opens the profile beside the mention itself.
                         if let (true, Some(user)) = (chip.clicked(), user) {
-                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: chip.rect.right_top() + vec2(8.0, 0.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: super::profile::beside(chip.rect) });
                         }
                     }
                     Inline::ChannelLink { guild, channel, message, url } => match self.link_pieces(m, *guild, *channel, *message) {
@@ -8227,8 +8222,7 @@ impl RustCord {
                     }
                     if r.clicked() {
                         if let Some(u) = &other {
-                            let at = r.interact_pointer_pos().unwrap_or(r.rect.left_bottom());
-                            actions.push(UiAction::OpenProfile { user: Box::new(u.clone()), guild: None, pos: at + vec2(12.0, -40.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(u.clone()), guild: None, pos: super::profile::beside(r.rect) });
                         }
                     }
                     match (mine, note.is_empty()) {

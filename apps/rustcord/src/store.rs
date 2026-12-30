@@ -3320,6 +3320,17 @@ impl Store {
         true
     }
 
+    /// What was last seen in a channel that isn't open yet (read from disk):
+    /// opening it shows this at once, and still asks Discord for the newest.
+    pub fn warm_messages(&mut self, channel: Id, list: Vec<Message>) {
+        // (Not in place of what's opened, and none of those go for it.)
+        if self.messages.contains_key(&channel) || self.messages.len() >= MAX_LOADED_CHANNELS {
+            return;
+        }
+        let viewed = Some(Instant::now());
+        self.messages.insert(channel, ChannelMessages { list, loaded: true, stale: true, from_cache: true, has_more: true, viewed, ..Default::default() });
+    }
+
     /// Merge a REST page (newest-first) into the cache.
     pub fn add_history(&mut self, channel: Id, before: Option<Id>, mut msgs: Vec<Message>) {
         self.learn_page(&mut msgs);
@@ -4541,6 +4552,22 @@ mod tests {
     /// Newest first, as Discord sends a page.
     fn rpage(ids: impl DoubleEndedIterator<Item = u64>) -> Vec<Message> {
         page(&ids.rev().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_page_warmed_from_disk_shows_at_once_until_the_real_one_replaces_it() {
+        let ch = Id(9);
+        let mut store = Store::default();
+        store.warm_messages(ch, rpage(901..=910));
+        let cm = &store.messages[&ch];
+        // Shown, and still asked for when it opens.
+        assert!(cm.loaded && cm.stale && cm.from_cache && !cm.loading && cm.list.len() == 10);
+        store.add_history(ch, None, rpage(951..=1000));
+        let cm = &store.messages[&ch];
+        assert_eq!((cm.list.len(), cm.list[0].id, cm.stale), (50, Id(951), false));
+        // Never in place of what is loaded.
+        store.warm_messages(ch, rpage(901..=910));
+        assert_eq!(store.messages[&ch].list.len(), 50);
     }
 
     #[test]

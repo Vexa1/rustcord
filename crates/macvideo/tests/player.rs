@@ -26,7 +26,7 @@ fn main() {
         assert!((player.duration().unwrap() - 2.0).abs() < 0.1, "{:?}", player.duration());
         until("a first picture while paused", Box::new(|| player.picture().is_some()));
         let mut times = Vec::new();
-        player.play();
+        player.play(1.0);
         let start = Instant::now();
         until("the end", Box::new(|| {
             if let Some((picture, at)) = player.picture() {
@@ -42,6 +42,12 @@ fn main() {
         player.seek(1.0);
         until("the picture at one second", Box::new(|| player.picture().is_some_and(|(_, at)| (at - 1.0).abs() < 0.06)));
         assert!(!player.running());
+        // The second that is left, twice as fast.
+        player.play(2.0);
+        let start = Instant::now();
+        until("the end again", Box::new(|| !player.running()));
+        println!("a second at double speed took {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(950), "{:?}", start.elapsed());
         drop(player);
         let missing = Player::open("/nonexistent.mp4").expect("opens later");
         until("a failure", Box::new(|| matches!(missing.state(), State::Failed(_))));

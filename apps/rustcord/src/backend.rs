@@ -52,6 +52,8 @@ pub enum Command {
     FetchMessages { channel: Id, page: crate::store::Page },
     /// Read a channel's saved history from disk for the UI (off its thread).
     LoadCachedMessages { account: Id, channel: Id },
+    /// The same for channels that aren't open yet, only the newest messages of each.
+    WarmMessages { account: Id, channels: Vec<Id> },
     /// Messages around one (paced like history), answered as `Event::Api`.
     FetchAround { tag: String, channel: Id, around: Id, limit: u8 },
     Send(OutgoingMessage),
@@ -270,6 +272,8 @@ pub enum Command {
     /// Ask the registry whether these users are on RustCord (profiles being drawn).
     RegistryLookup(Vec<Id>),
     /// Op 8 by name: members whose username / nickname starts with `query`.
+    /// One place of a Search Everywhere: your DMs (no `place`) or a server.
+    SearchPlace { run: u64, place: Option<Id>, filters: discord::http::SearchQuery },
     SearchMembers { guild: Id, query: String },
     /// Go Live, op 18: ask to stream in this call.
     /// `region`: the channel's Region Override, or the DM call's region.
@@ -313,6 +317,7 @@ pub enum Event {
     Messages { channel: Id, page: crate::store::Page, result: Result<Vec<Message>, String> },
     /// A channel's saved history read from disk (`None` if there is none).
     CachedMessages { channel: Id, list: Option<Vec<Message>> },
+    WarmMessages { channel: Id, list: Vec<Message> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
@@ -381,6 +386,7 @@ pub enum Event {
     MessageChanged { channel: Id, msg: Id, deleted: bool, error: Option<String> },
     /// A search's answer: `filters` as asked (its page and order).
     Search { query: String, filters: discord::http::SearchQuery, result: Result<(u64, Vec<Message>), String> },
+    SearchedPlace { run: u64, place: Option<Id>, offset: u32, result: Result<(u64, Vec<Message>), String> },
     /// A page of recent mentions (`before`: the one asked before, None for the first).
     Mentions { before: Option<Id>, result: Result<Vec<Message>, String> },
     GuildProfile { guild: Id, result: Result<discord::model::GuildProfile, String> },
@@ -2129,6 +2135,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Search { query, filters, result });
                 });
             }
+            Command::SearchPlace { run, place, filters } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = match place {
+                        // (A server's search has no use for the channel.)
+                        Some(guild) => http.search(Some(guild), guild, &filters).await,
+                        None => http.search_dms(&filters).await,
+                    };
+                    em.emit(Event::SearchedPlace { run, place, offset: filters.offset, result: result.map_err(|e| format!("{e:#}")) });
+                });
+            }
             Command::FetchMentions { before, guild, roles, everyone } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
@@ -2215,6 +2232,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         Page::Around(m) => http.messages_around(channel, m, JUMP_PAGE as u8).await.and_then(|v| Ok(serde_json::from_value(v)?)),
                     };
                     em.emit(Event::Messages { channel, page, result: result.map_err(|e| format!("{e:#}")) });
+                });
+            }
+            Command::WarmMessages { account, channels } => {
+                let em = em.clone();
+                tokio::task::spawn_blocking(move || {
+                    for channel in channels {
+                        if let Some(mut list) = crate::cache::load_messages(account, channel) {
+                            list.drain(..list.len().saturating_sub(50));
+                            em.emit(Event::WarmMessages { channel, list });
+                        }
+                    }
                 });
             }
             Command::LoadCachedMessages { account, channel } => {

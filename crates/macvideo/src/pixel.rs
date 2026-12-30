@@ -300,4 +300,52 @@ impl PixelBuffer {
             Ok(read(&Planes { width, height, layout, first, first_stride, second, second_stride }))
         }
     }
+
+    /// The picture as RGBA, row by row (for saving it as a file).
+    pub fn rgba(&self) -> Result<Vec<u8>, &'static str> {
+        // (Not said: HD video is 709, smaller 601, as players take it.)
+        let matrix = self.matrix().unwrap_or(if self.height() >= 720 { Matrix::Bt709 } else { Matrix::Bt601 });
+        self.read(|p| {
+            let mut out = Vec::with_capacity(p.width * p.height * 4);
+            for y in 0..p.height {
+                let first = &p.first[y * p.first_stride..];
+                match p.layout {
+                    Layout::Bgra => out.extend(first.chunks_exact(4).take(p.width).flat_map(|c| [c[2], c[1], c[0], 255])),
+                    Layout::Nv12 { full_range } => {
+                        let colours = &p.second[y / 2 * p.second_stride..];
+                        let (black, light, colour) = if full_range { (0.0, 1.0, 1.0) } else { (16.0, 255.0 / 219.0, 255.0 / 224.0) };
+                        let (rv, gu, gv, bu) = match matrix {
+                            Matrix::Bt601 => (1.402, 0.344_136, 0.714_136, 1.772),
+                            Matrix::Bt709 => (1.5748, 0.187_324, 0.468_124, 1.8556),
+                        };
+                        for x in 0..p.width {
+                            let l = (f32::from(first[x]) - black) * light;
+                            let u = (f32::from(colours[x / 2 * 2]) - 128.0) * colour;
+                            let v = (f32::from(colours[x / 2 * 2 + 1]) - 128.0) * colour;
+                            // (`as` keeps each within 0 to 255.)
+                            out.extend([(l + rv * v + 0.5) as u8, (l - gu * u - gv * v + 0.5) as u8, (l + bu * u + 0.5) as u8, 255]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+    }
+}
+
+#[cfg(test)]
+mod rgba_tests {
+    use super::*;
+
+    #[test]
+    fn a_grey_picture_is_grey() {
+        let grey = PixelBuffer::nv12(16, 16, |y, _, uv, _| {
+            y.fill(126);
+            uv.fill(128);
+        })
+        .unwrap();
+        let rgba = grey.rgba().unwrap();
+        assert_eq!(rgba.len(), 16 * 16 * 4);
+        assert_eq!(rgba[..4], [128, 128, 128, 255]);
+    }
 }

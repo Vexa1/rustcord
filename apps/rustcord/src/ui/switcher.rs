@@ -18,7 +18,7 @@ pub const HISTORY_LEN: usize = 8;
 const MAX_RESULTS: usize = 60;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mode {
+pub(super) enum Mode {
     All,
     Users,
     Text,
@@ -71,7 +71,7 @@ struct Entry {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Found {
+pub(super) enum Found {
     Channel(Id),
     Friend(Id),
     Guild(Id),
@@ -79,7 +79,7 @@ enum Found {
 
 /// In Discord's order: DMs, friends, then each server and its channels.
 #[derive(Default)]
-struct Index {
+pub(super) struct Index {
     entries: Vec<Entry>,
     /// The last search and all it found (places in `entries`): what's typed
     /// after it is only looked for among those.
@@ -91,8 +91,14 @@ impl Index {
         self.entries.push(Entry { name: name.trim_start_matches('#').to_lowercase().into(), sub, mode, to });
     }
 
+    /// Only what `keep` says from now on.
+    pub(super) fn keep(&mut self, keep: impl Fn(Found) -> bool) {
+        self.entries.retain(|e| keep(e.to));
+        self.last = None;
+    }
+
     /// The best [`MAX_RESULTS`] for `q` (lower case), best first.
-    fn search(&mut self, mode: Mode, q: &str) -> Vec<Found> {
+    pub(super) fn search(&mut self, mode: Mode, q: &str) -> Vec<Found> {
         let before = self.last.take().filter(|(m, asked, _)| *m == mode && q.contains(asked.as_str())).map(|(_, _, at)| at);
         let mut ranked: [Vec<Found>; 3] = Default::default();
         let mut all = Vec::new();
@@ -273,7 +279,7 @@ impl RustCord {
     }
 
     /// Everything the switcher finds, by name.
-    fn switcher_index(&self) -> Index {
+    pub(super) fn switcher_index(&self) -> Index {
         let mut index = Index::default();
         let direct: std::rc::Rc<str> = crate::i18n::tr("Direct Message").to_lowercase().into();
         let mut dm_with = std::collections::HashSet::new();

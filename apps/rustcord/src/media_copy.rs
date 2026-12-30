@@ -103,7 +103,7 @@ pub fn save_video(ctx: &egui::Context, url: &str) {
         // (Only a video's extension, as `file_name` does for pictures.)
         let file = format!("{stem}.{}", crate::video_player::video_extension(&url));
         let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::tr("Save Video")).set_file_name(file).save_file() else { return };
-        let done = match download(&url, &path) {
+        let done = match download(&url, &path, &mut |_| {}) {
             Ok(()) => (crate::i18n::tr("Video Saved").to_string(), false),
             Err(e) => {
                 log::warn!("media copy: couldn't save the video: {e}");
@@ -118,15 +118,29 @@ pub fn save_video(ctx: &egui::Context, url: &str) {
     });
 }
 
-/// `url` into the file at `path`, piece by piece.
-fn download(url: &str, path: &std::path::Path) -> Result<(), String> {
+/// A toast from another thread, on the next frame.
+pub(crate) fn tell(ctx: &egui::Context, text: String, error: bool) {
+    if let Ok(mut list) = DONE.lock() {
+        list.push((text, error));
+    }
+    ctx.request_repaint();
+}
+
+/// `url` into the file at `path`, piece by piece; `share` hears how much of
+/// it (0 to 1) has come.
+pub(crate) fn download(url: &str, path: &std::path::Path, share: &mut dyn FnMut(f32)) -> Result<(), String> {
     use std::io::Write;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     // (Errors without the address: attachment links are signed.)
     rt.block_on(async {
         let mut r = reqwest::get(url).await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
         let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        let (size, mut had) = (r.content_length().unwrap_or(0), 0u64);
         while let Some(piece) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+            had += piece.len() as u64;
+            if size > 0 {
+                share(had as f32 / size as f32);
+            }
             file.write_all(&piece).map_err(|e| e.to_string())?;
         }
         file.flush().map_err(|e| e.to_string())

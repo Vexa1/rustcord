@@ -38,15 +38,13 @@ sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.pl
 cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
 sh packaging/macos/fonts.sh "$app/Contents/Resources/Fonts"
 
-# The icon in the sizes the Finder and the Dock ask for, up to the 256 px
-# picture there is.
+# The icon in the sizes the Finder and the Dock ask for (on Apple's grid:
+# smaller in its square than the other systems' icon, with a shadow).
 iconset="$stage/RustCord.iconset"
 mkdir -p "$iconset"
-for size in 16 32 128 256; do
-    sips -z "$size" "$size" apps/rustcord/assets/icon-256.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
-done
-for size in 16 32 128; do
-    sips -z "$((size * 2))" "$((size * 2))" apps/rustcord/assets/icon-256.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" packaging/macos/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" packaging/macos/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/RustCord.icns"
 rm -rf "$iconset"

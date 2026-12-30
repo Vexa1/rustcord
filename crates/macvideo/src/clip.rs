@@ -29,7 +29,7 @@ extern "C" {
 
 /// What a `CMSampleBufferRef` points to, for Objective-C's type checks.
 #[repr(C)]
-struct SampleBuffer {
+pub(crate) struct SampleBuffer {
     _opaque: [u8; 0],
 }
 

@@ -686,7 +686,8 @@ impl RustCord {
                     tile_act = Some((tile.id, act));
                 }
                 if resp.clicked() {
-                    clicked = Some((i, resp.interact_pointer_pos().unwrap_or(min)));
+                    // (Beside the avatar in the middle of the tile.)
+                    clicked = Some((i, rect.center() + vec2(56.0, -60.0)));
                 }
                 if resp.secondary_clicked() {
                     menu = Some((tile_menu(tile.screen && tile.me, tile.id, channel), resp.interact_pointer_pos().unwrap_or(min)));
@@ -710,7 +711,8 @@ impl RustCord {
                         tile_act = Some((tile.id, act));
                     }
                     if resp.clicked() {
-                        clicked = Some((i, resp.interact_pointer_pos().unwrap_or(min)));
+                        // (Beside the avatar in the middle of the tile.)
+                    clicked = Some((i, rect.center() + vec2(56.0, -60.0)));
                     }
                     if resp.secondary_clicked() {
                         menu = Some((tile_menu(tile.screen && tile.me, tile.id, channel), resp.interact_pointer_pos().unwrap_or(min)));
@@ -738,7 +740,7 @@ impl RustCord {
                 TileClick::Camera => self.focus_camera(tile.id),
                 TileClick::Profile => {
                     if let Some(user) = tile.person.user.clone() {
-                        self.open_profile(user, gid, at + vec2(12.0, -60.0));
+                        self.click_profile(user, gid, at);
                     }
                 }
             }
@@ -1663,7 +1665,7 @@ impl RustCord {
             if let Some((uid, at)) = menu {
                 self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid, channel), Rect::from_min_size(at, vec2(1.0, 1.0)));
             } else if let Some((user, at)) = open {
-                self.open_profile(user, None, at + vec2(12.0, 0.0));
+                self.click_profile(user, None, at + vec2(8.0, 0.0));
             }
         }
         let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - bar_h), area.max);

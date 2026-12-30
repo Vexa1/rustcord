@@ -10,7 +10,9 @@ use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_foundation::NSString;
 
 #[link(name = "AVFoundation", kind = "framework")]
-extern "C" {}
+extern "C" {
+    static AVAudioTimePitchAlgorithmTimeDomain: Ref;
+}
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {
@@ -132,9 +134,13 @@ impl Player {
         seconds(unsafe { msg_send![&*self.player, currentTime] }).unwrap_or(0.0)
     }
 
-    pub fn play(&self) {
-        // SAFETY: takes nothing.
-        unsafe { msg_send![&*self.player, play] }
+    /// Plays at `speed` times its own (1: as recorded), voices at their own pitch.
+    pub fn play(&self, speed: f32) {
+        // SAFETY: a constant string of the framework's; `setRate:` takes a float.
+        unsafe {
+            let _: () = msg_send![&*self.item, setAudioTimePitchAlgorithm: AVAudioTimePitchAlgorithmTimeDomain.cast::<AnyObject>()];
+            msg_send![&*self.player, setRate: speed.clamp(0.1, 4.0)]
+        }
     }
 
     pub fn pause(&self) {

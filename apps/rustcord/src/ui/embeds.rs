@@ -302,6 +302,37 @@ fn paint_embed_bar(p: &egui::Painter, card: Rect, radius: f32, outline: f32, col
     p.with_clip_rect(strip).rect_filled(shape, if opaque { radius + outline } else { radius }, colour);
 }
 
+/// The video player's menu while it is open: where, and since which pass.
+const VIDEO_MENU: &str = "video_menu";
+const VIDEO_SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+
+/// The speed after (or before) `speed`; the last one stays.
+fn next_speed(speed: f32, faster: bool) -> f32 {
+    if faster {
+        VIDEO_SPEEDS.into_iter().find(|s| *s > speed + 0.01).unwrap_or(speed)
+    } else {
+        VIDEO_SPEEDS.into_iter().rev().find(|s| *s < speed - 0.01).unwrap_or(speed)
+    }
+}
+
+/// What the video player's menu picked.
+#[derive(Clone, Copy)]
+enum VideoAct {
+    Speed(f32),
+    Loop,
+    Skip(f64),
+    Save(crate::video_export::Format),
+    Still,
+    Link,
+}
+
+#[test]
+fn speeds_go_up_and_down_the_list() {
+    assert_eq!(next_speed(1.0, true), 1.25);
+    assert_eq!(next_speed(1.0, false), 0.75);
+    assert_eq!((next_speed(3.0, true), next_speed(0.25, false)), (3.0, 0.25));
+}
+
 impl RustCord {
     /// All of a message's embeds, below its text.
     pub(super) fn embeds_ui(&self, ui: &mut Ui, m: &Message, actions: &mut Vec<UiAction>) {
@@ -739,10 +770,32 @@ impl RustCord {
             if clicked {
                 actions.push(UiAction::VideoMute);
             }
+            let button_at = button;
             let button = Rect::from_center_size(c, vec2(32.0, 32.0));
             let on = ui.rect_contains_pointer(button);
             if let Some((volume, done)) = media_volume_slider(ui, &painter, id, button, on, if p.muted { 0.0 } else { p.volume }, self.theme.accent, false) {
                 actions.push(UiAction::VideoVolume { volume, done });
+            }
+            // The settings, next to the volume, with the speed when it isn't the usual.
+            let mut right = bar.right() - 64.0;
+            if rect.width() >= 200.0 {
+                right -= 32.0;
+                let (c, clicked) = button_at(ui, right, "settings", "Settings");
+                painter.text(c, Align2::CENTER_CENTER, icon::SETTINGS, icon_font(17.0), Color32::WHITE);
+                let badge = match (crate::video_export::progress(), p.speed()) {
+                    (Some(share), _) => Some(format!("{}%", (share * 100.0) as u32)),
+                    (None, speed) if speed != 1.0 => Some(format!("{speed}×")),
+                    _ => None,
+                };
+                if let Some(badge) = badge {
+                    let g = painter.layout_no_wrap(badge, bold_font(9.0), Color32::WHITE);
+                    let pill = Rect::from_center_size(c + vec2(7.0, -8.0), g.size() + vec2(6.0, 1.0));
+                    painter.rect_filled(pill, 6.0, self.theme.accent);
+                    painter.galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+                }
+                if clicked {
+                    actions.push(UiAction::VideoMenu(pos2(c.x + 16.0, bar.top() - 4.0)));
+                }
             }
             // "0:01 / 0:36" after an 8 px gap: 4 px around the text, 2 px
             // around the slash. Left out where the box is too narrow for it.
@@ -750,7 +803,7 @@ impl RustCord {
             let mut x = bar.left() + 32.0 + 8.0 + 4.0;
             let parts = [crate::video_player::fmt_time(st.position), "/".to_string(), total].map(|s| painter.layout_no_wrap(s, crate::style::medium(12.0), Color32::WHITE));
             let time_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 4.0;
-            if x + time_w + 4.0 <= bar.right() - 64.0 {
+            if x + time_w + 4.0 <= right {
                 for (i, g) in parts.into_iter().enumerate() {
                     let w = g.size().x;
                     painter.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, Color32::WHITE);
@@ -761,7 +814,7 @@ impl RustCord {
             }
             // Seek bar in what is left (7 px either side): a 6 px rail with
             // round ends, blurple up to the position, a knob on hover.
-            let rail = Rect::from_min_max(pos2(x + 7.0, bar.center().y - 3.0), pos2(bar.right() - 64.0 - 7.0, bar.center().y + 3.0));
+            let rail = Rect::from_min_max(pos2(x + 7.0, bar.center().y - 3.0), pos2(right - 7.0, bar.center().y + 3.0));
             if rail.width() > 24.0 {
                 let sr = ui.interact(rail.expand2(vec2(0.0, 9.0)), seek_id, Sense::click_and_drag());
                 let frac = match st.duration {
@@ -779,6 +832,16 @@ impl RustCord {
                 if sr.hovered() || sr.dragged() {
                     painter.circle_filled(pos2(filled.right(), rail.center().y), 6.0, Color32::WHITE);
                 }
+                // The time there, over the bar.
+                let pointer = sr.hover_pos().or(sr.interact_pointer_pos().filter(|_| sr.dragged()));
+                if let (Some(pos), Some(d)) = (pointer, st.duration) {
+                    let g = painter.layout_no_wrap(crate::video_player::fmt_time(f64::from(at(pos.x)) * d), crate::style::medium(12.0), Color32::WHITE);
+                    let half = g.size().x / 2.0 + 6.0;
+                    let x = pos.x.clamp(rail.left(), rail.right()).clamp(rect.left() + half, (rect.right() - half).max(rect.left() + half));
+                    let tip = Rect::from_center_size(pos2(x, bar.top() - 14.0), g.size() + vec2(12.0, 6.0));
+                    painter.rect_filled(tip, 4.0, Color32::from_black_alpha(200));
+                    painter.galley(tip.center() - g.size() / 2.0, g, Color32::WHITE);
+                }
                 if sr.clicked() || sr.drag_stopped() {
                     if let Some(pos) = sr.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
                         actions.push(UiAction::VideoSeek(url.to_string(), at(pos.x)));
@@ -790,6 +853,129 @@ impl RustCord {
         // A click on the picture itself plays / pauses.
         if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| !bar.contains(pos)) {
             actions.push(UiAction::VideoToggle(url.to_string()));
+        }
+        // Twice (which leaves it playing as it was): full screen, and back.
+        if resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| !bar.contains(pos)) {
+            actions.push(UiAction::VideoFullscreen);
+        }
+    }
+
+    pub(super) fn toggle_video_menu(&mut self, at: egui::Pos2) {
+        let id = egui::Id::new(VIDEO_MENU);
+        let opened = self.ctx.cumulative_pass_nr();
+        self.ctx.data_mut(|d| match d.get_temp::<(egui::Pos2, u64)>(id) {
+            Some(_) => d.remove::<(egui::Pos2, u64)>(id),
+            None => {
+                d.insert_temp(id, (at, opened));
+                d.remove::<Vec<usize>>(super::guild_menu::sub_path_id());
+            }
+        });
+    }
+
+    /// The video player's settings: speed, looping, saving it (or the picture
+    /// it stands at) as a file.
+    pub fn video_menu_ui(&mut self, ctx: &egui::Context) {
+        use super::guild_menu::{draw_menu_at, item, Row};
+        let id = egui::Id::new(VIDEO_MENU);
+        let Some((at, opened)) = ctx.data(|d| d.get_temp::<(egui::Pos2, u64)>(id)) else { return };
+        let Some(p) = self.video_player.as_mut() else {
+            ctx.data_mut(|d| d.remove::<(egui::Pos2, u64)>(id));
+            return;
+        };
+        let speed = p.speed();
+        let named = |s: f32| if s == 1.0 { crate::i18n::tr("Normal").to_string() } else { format!("{s}×") };
+        let speeds = VIDEO_SPEEDS.iter().map(|&s| Row::Radio { label: named(s), sub: None, on: s == speed, act: VideoAct::Speed(s) }).collect();
+        let formats = crate::video_export::Format::ALL.iter().map(|&f| item(None, f.label(), VideoAct::Save(f))).collect();
+        let mut rows = vec![
+            Row::Sub { glyph: None, label: crate::i18n::tr("Speed").into(), sub: Some(named(speed)), rows: speeds },
+            Row::Check { glyph: None, label: crate::i18n::tr("Loop").into(), on: p.looped(), act: VideoAct::Loop },
+            Row::Sep,
+            item(None, "Back 10 Seconds", VideoAct::Skip(-10.0)),
+            item(None, "Forward 10 Seconds", VideoAct::Skip(10.0)),
+            Row::Sep,
+            Row::Sub { glyph: None, label: crate::i18n::tr("Save As").into(), sub: None, rows: formats },
+        ];
+        if p.still().is_some() {
+            rows.push(item(Some(icon::SAVE_MEDIA), "Save This Frame", VideoAct::Still));
+        }
+        rows.push(item(Some(icon::LINK), "Copy Link", VideoAct::Link));
+        // (Up from the button: about as tall as its rows.)
+        let top = egui::pos2(at.x - 168.0, at.y - 316.0);
+        let (mut picked, mut rects) = (None, Vec::new());
+        draw_menu_at(ctx, &self.theme, id.with("menu"), top, &rows, 0, &mut picked, &mut rects, egui::Order::Tooltip);
+        match picked {
+            Some(VideoAct::Speed(s)) => p.set_speed(s),
+            Some(VideoAct::Loop) => p.set_looped(!p.looped()),
+            Some(VideoAct::Skip(secs)) => p.skip(secs),
+            Some(VideoAct::Save(format)) => crate::video_export::save(ctx, &p.url, format),
+            Some(VideoAct::Still) => {
+                if let Some((picture, secs)) = p.still() {
+                    crate::video_export::save_still(ctx, &p.url, secs, picture);
+                }
+            }
+            Some(VideoAct::Link) => {
+                ctx.copy_text(p.url.clone());
+                self.toast_success(crate::i18n::tr("Link Copied!"));
+            }
+            None => {}
+        }
+        let outside = ctx.cumulative_pass_nr() > opened + 1
+            && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r| r.contains(p))));
+        // (Skipping and looping leave it open, to go on.)
+        let done = picked.is_some_and(|a| !matches!(a, VideoAct::Skip(_) | VideoAct::Loop));
+        if done || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<(egui::Pos2, u64)>(id));
+        }
+    }
+
+    /// A video filling the window has the keyboard: Space or K plays and
+    /// pauses, the arrows (J and L) skip 5 (10) seconds or change the volume,
+    /// `,` and `.` go picture by picture while paused, `<` and `>` change the
+    /// speed, M mutes and F leaves. Before anything else sees the keys.
+    pub fn video_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key};
+        if !self.video_player.as_ref().is_some_and(|p| p.fullscreen) {
+            return;
+        }
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        let mut pressed = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|e| match e {
+                Event::Text(_) => false,
+                Event::Key { key, pressed: down, modifiers, .. } if !(modifiers.command || modifiers.ctrl || modifiers.alt) && *key != Key::Escape => {
+                    if *down {
+                        pressed.push((*key, modifiers.shift));
+                    }
+                    false
+                }
+                _ => true,
+            });
+        });
+        let Some(p) = self.video_player.as_mut() else { return };
+        let mut mute = false;
+        for (key, shift) in pressed {
+            match (key, shift) {
+                (Key::Space | Key::K, _) => p.toggle(),
+                (Key::ArrowLeft, _) => p.skip(-5.0),
+                (Key::ArrowRight, _) => p.skip(5.0),
+                (Key::J, _) => p.skip(-10.0),
+                (Key::L, _) => p.skip(10.0),
+                (Key::ArrowUp, _) => p.set_volume(p.volume + 0.05),
+                (Key::ArrowDown, _) => p.set_volume(p.volume - 0.05),
+                (Key::Home, _) => p.seek(0.0),
+                (Key::Comma, true) => p.set_speed(next_speed(p.speed(), false)),
+                (Key::Period, true) => p.set_speed(next_speed(p.speed(), true)),
+                (Key::Comma, false) if !p.state().playing => p.skip(-1.0 / 30.0),
+                (Key::Period, false) if !p.state().playing => p.skip(1.0 / 30.0),
+                (Key::M, _) => mute = true,
+                (Key::F, _) => p.fullscreen = false,
+                _ => {}
+            }
+        }
+        if mute {
+            self.apply_action(UiAction::VideoMute);
         }
     }
 
