@@ -2,9 +2,8 @@
 # build, joined into one RustCord.app in a .dmg, which is then started on a Mac
 # and photographed. A pull request only gets the tests, which compile the same
 # code; every push gets the .dmg under the run's "Artifacts". A version tag
-# (v1.2.3) also attaches it to that version's draft release, next to the Windows
-# installer; the release is published once everything is attached (releases are
-# immutable from then on, with GitHub's release attestation).
+# (v1.2.3) also attaches it to that version's draft release. The Mac is the only system
+# RustCord is built and tested for.
 name: macOS build
 
 on:
@@ -27,10 +26,7 @@ on:
       - "website/**"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/*.*"
-      - ".github/workflows/linux.yml"
-      - ".github/workflows/package-managers.yml"
       - ".github/workflows/website.yml"
-      - ".github/workflows/windows.yml"
   pull_request:
     paths-ignore: *no-app-code
   workflow_dispatch:

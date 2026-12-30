@@ -70,9 +70,14 @@ impl Screen {
 
 /// How often a game's window is looked at, to follow it when it moves.
 pub const FOLLOW: Duration = Duration::from_millis(200);
+/// Locked and unchanged for this long, the overlay gives back the memory it draws with.
+const REST: Duration = Duration::from_secs(5);
 
 /// One of the system's see-through, always-on-top windows.
 pub trait Layer {
+    /// Nothing changes for now: what drawing the next picture can make again is given back
+    /// (the window keeps showing the last one).
+    fn rest(&mut self) {}
     /// What tells it from the others (its window's handle).
     fn id(&self) -> u64;
     /// Its picture: `width` × `height` premultiplied BGRA pixels, rows top
@@ -178,6 +183,10 @@ pub struct Core<P: Platform> {
     target: isize,
     screen: Option<Screen>,
     gui: Option<Gui>,
+    /// What the last one knew (the widgets' sizes, the chat's draft), for the next.
+    rested: Option<(egui::Memory, ui::State, Instant)>,
+    /// The next frame is only due to give that memory back.
+    resting: bool,
     layers: Vec<Slot<P::Layer>>,
     /// A frame is asked for.
     frame_due: bool,
@@ -207,6 +216,8 @@ impl<P: Platform> Core<P> {
             target: 0,
             screen: None,
             gui: None,
+            rested: None,
+            resting: false,
             layers: Vec::new(),
             frame_due: false,
             lock_key: None,
@@ -323,14 +334,22 @@ impl<P: Platform> Core<P> {
 
     /// Draws a frame: egui's, then into the windows that show it.
     pub fn frame(&mut self) {
-        self.frame_due = false;
+        let asked = std::mem::take(&mut self.frame_due);
         self.platform.frame_in(None);
+        if std::mem::take(&mut self.resting) && !asked {
+            self.rest();
+            return;
+        }
         let (Some(model), Some(screen)) = (self.model.clone(), self.screen) else {
             self.hide_all();
             return;
         };
         if self.gui.is_none() {
             let mut gui = Gui::new();
+            if let Some((memory, state, start)) = self.rested.take() {
+                gui.ctx.memory_mut(|m| *m = memory);
+                (gui.state, gui.start) = (state, start);
+            }
             for (key, image) in &self.pictures {
                 gui.add_image(*key, image);
             }
@@ -425,7 +444,18 @@ impl<P: Platform> Core<P> {
             self.request_frame();
         } else if delay < Duration::from_secs(60) {
             self.platform.frame_in(Some(delay));
+        } else if !self.unlocked {
+            self.resting = true;
+            self.platform.frame_in(Some(REST));
         }
+    }
+
+    /// Lets go of the fonts, textures and pictures' copies: most of what the overlay takes.
+    fn rest(&mut self) {
+        if let Some(gui) = self.gui.take() {
+            self.rested = Some((gui.ctx.memory(Clone::clone), gui.state, gui.start));
+        }
+        self.layers.iter_mut().for_each(|slot| slot.layer.rest());
     }
 
     fn hide_all(&mut self) {
@@ -617,5 +647,94 @@ mod tests {
         // Kept on the screen.
         let edge = Rect::from_min_max(pos2(-4.0, 1000.0), pos2(40.0, 1200.0));
         assert_eq!(pixel_rect(edge, 1.0, (1920, 1080)), [0, 999, 41, 1080]);
+    }
+
+    #[derive(Default)]
+    struct Paper {
+        pixels: Vec<u8>,
+        rests: usize,
+    }
+
+    impl Layer for Paper {
+        fn id(&self) -> u64 {
+            1
+        }
+        fn pixels(&mut self, width: usize, height: usize) -> Option<&mut [u8]> {
+            self.pixels.resize(width * height * 4, 0);
+            Some(&mut self.pixels)
+        }
+        fn show(&mut self, _: &Screen, _: [i32; 4]) {}
+        fn hide(&mut self) {}
+        fn set_mode(&mut self, _: bool, _: bool) {}
+        fn rest(&mut self) {
+            self.pixels = Vec::new();
+            self.rests += 1;
+        }
+    }
+
+    /// A system that only remembers when the next frame is wanted.
+    #[derive(Default)]
+    struct Pretend(Option<Duration>);
+
+    impl Platform for Pretend {
+        type Layer = Paper;
+        fn layer(&mut self) -> Option<Paper> {
+            Some(Paper::default())
+        }
+        fn screen(&self, _: isize) -> Option<Screen> {
+            Some(Screen { origin: [0, 0], size: [1280, 720], ppp: 1.0 })
+        }
+        fn fills_screen(&self, _: isize) -> bool {
+            false
+        }
+        fn grab_shortcut(&mut self, _: Option<(u32, u32)>) -> bool {
+            true
+        }
+        fn take_keyboard(&mut self, _: &Paper) -> bool {
+            false
+        }
+        fn give_back_keyboard(&mut self) {}
+        fn set_cursor(&mut self, _: egui::CursorIcon, _: &[Slot<Paper>]) {}
+        fn modifiers(&self) -> egui::Modifiers {
+            egui::Modifiers::NONE
+        }
+        fn frame_in(&mut self, delay: Option<Duration>) {
+            self.0 = delay;
+        }
+    }
+
+    /// Unchanged for a while, the overlay keeps its window but not what it draws with; the
+    /// next change finds the widget where it was, at once.
+    #[test]
+    fn a_still_overlay_gives_its_memory_back() {
+        let (events, _heard) = std::sync::mpsc::channel();
+        let mut core = Core::new(Pretend::default(), egui::Context::default(), events);
+        let mut model = Model::default();
+        model.layout.quick_actions.on = true;
+        model.layout.quick_actions.pinned = true;
+        core.command(Cmd::Target(0));
+        core.command(Cmd::Model(Arc::new(model.clone())));
+        for _ in 0..200 {
+            core.frame();
+            if core.resting {
+                break;
+            }
+        }
+        assert_eq!(core.platform.0, Some(REST));
+        let shown = core.layers.iter().find(|slot| slot.shown).map(|slot| slot.rect).expect("a widget");
+        core.frame();
+        assert!(core.gui.is_none() && core.platform.0.is_none());
+        assert!(core.layers[0].layer.pixels.is_empty() && core.layers[0].layer.rests == 1 && core.layers[0].shown);
+        // Something changed.
+        model.clickable_regions = true;
+        core.command(Cmd::Model(Arc::new(model)));
+        core.frame();
+        assert!(core.gui.is_some());
+        assert_eq!(core.layers[0].rect, shown);
+        assert!(core.layers[0].layer.pixels.iter().any(|&byte| byte != 0));
+        // A change that comes while it waits to rest is drawn, not slept through.
+        core.request_frame();
+        core.frame();
+        assert!(core.gui.is_some());
     }
 }

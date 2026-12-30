@@ -4053,6 +4053,11 @@ impl RustCord {
             self.voice_ui.prefs.game_overlay = v;
             self.voice_ui.changed();
         }
+        // (Shown while the overlay is off too: it is how to turn it on.)
+        if cfg!(target_os = "macos") {
+            self.overlay_shortcut_row(ui, t, true);
+            ui.add_space(8.0);
+        }
         if !self.voice_ui.prefs.game_overlay {
             return;
         }
@@ -4067,7 +4072,7 @@ impl RustCord {
         }
 
         section(ui, t, 1, "General");
-        self.overlay_shortcut_row(ui, t);
+        self.overlay_shortcut_row(ui, t, false);
         ui.add_space(8.0);
         if let Some(v) = toggle_row(ui, t, "Enable overlay clickable regions", "Allows areas of the overlay (ie notifications) to be clickable while the overlay is locked.", self.voice_ui.prefs.overlay_clickable) {
             self.voice_ui.prefs.overlay_clickable = v;
@@ -4127,6 +4132,10 @@ impl RustCord {
             prefs.overlay_notify_messages = v;
             changed = true;
         }
+        if let Some(v) = toggle_row(ui, t, "Animations", "New messages pop in and fade out. Off, they appear and go at once.", prefs.overlay_animations) {
+            prefs.overlay_animations = v;
+            changed = true;
+        }
         if let Some(v) = toggle_row(ui, t, "Welcome", "Shows a notice every time the overlay opens to let you know that the overlay is now active.", prefs.overlay_notify_welcome) {
             prefs.overlay_notify_welcome = v;
             changed = true;
@@ -4167,19 +4176,30 @@ impl RustCord {
         }
     }
 
-    /// The overlay's "Toggle overlay lock" shortcut, recorded like Push to
-    /// Talk's but as a combination (see `overlay::combo_pressed`).
-    fn overlay_shortcut_row(&mut self, ui: &mut Ui, t: &Theme) {
-        let rec_id = egui::Id::new("settings_overlay_lock_recording");
+    /// The overlay's "Toggle overlay lock" shortcut, or the one that turns the
+    /// overlay on and off (`switch`), recorded like Push to Talk's but as a
+    /// combination (see `overlay::combo_pressed`).
+    fn overlay_shortcut_row(&mut self, ui: &mut Ui, t: &Theme, switch: bool) {
+        let rec_id = egui::Id::new(("settings_overlay_lock_recording", switch));
         let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
-        let keys = crate::overlay::shortcut_keys(self.voice_ui.prefs.overlay_lock_key, self.voice_ui.prefs.overlay_lock_mods);
+        let prefs = &mut self.voice_ui.prefs;
+        let (title, about) = if switch { ("Toggle Overlay", "Turns the overlay on and off, also inside a game.") } else { ("Toggle Overlay Lock", "Toggle overlay interactivity lock.") };
+        let (key, mods) = if switch { (&mut prefs.overlay_switch_key, &mut prefs.overlay_switch_mods) } else { (&mut prefs.overlay_lock_key, &mut prefs.overlay_lock_mods) };
+        let mut changed = false;
+        let keys = if *key == 0 { Vec::new() } else { crate::overlay::shortcut_keys(*key, *mods) };
         ui.horizontal(|ui| {
             ui.set_height(40.0);
-            ui.label(RichText::new(crate::i18n::tr("Toggle Overlay Lock")).font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.label(RichText::new(crate::i18n::tr(title)).font(crate::style::medium(16.0)).color(t.header_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, "Edit Keybind") };
                 if b.clicked() {
                     ui.data_mut(|d| d.insert_temp(rec_id, !recording));
+                }
+                if switch && *key != 0 && !recording {
+                    ui.add_space(8.0);
+                    if secondary_button(ui, t, "Remove Keybind").clicked() {
+                        (*key, changed) = (0, true);
+                    }
                 }
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -4193,14 +4213,16 @@ impl RustCord {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 ui.data_mut(|d| d.insert_temp(rec_id, false));
-            } else if let Some((key, mods)) = crate::overlay::combo_pressed().or_else(|| ui.input(crate::overlay::combo_typed)).filter(|(key, _)| *key != 0x1b) {
-                self.voice_ui.prefs.overlay_lock_key = key;
-                self.voice_ui.prefs.overlay_lock_mods = mods;
-                self.voice_ui.changed();
+            } else if let Some(typed) = crate::overlay::combo_pressed().or_else(|| ui.input(crate::overlay::combo_typed)).filter(|(key, _)| *key != 0x1b) {
+                (*key, *mods) = typed;
+                changed = true;
                 ui.data_mut(|d| d.insert_temp(rec_id, false));
             }
         } else {
-            note(ui, t, "Toggle overlay interactivity lock.");
+            note(ui, t, about);
+        }
+        if changed {
+            self.voice_ui.changed();
         }
     }
 

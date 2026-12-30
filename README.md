@@ -265,7 +265,8 @@ xattr -dr com.apple.quarantine /Applications/RustCord.app
 - **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Desktop
   notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
   macOS** (macOS asks for camera access the first time). The game overlay is new on macOS: turn it
-  on in **Settings → Game Overlay**.
+  on and off in **Settings → Game Overlay** or, from anywhere, with Ctrl + Shift + O. Off, none of it
+  runs.
 - macOS support is still new, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
 
 <a id="highlights"></a>
@@ -411,7 +412,7 @@ cargo build --release                 # the program: target/release/rustcord
 sh packaging/linux/package.sh         # dist/RustCord-<version>-linux-x86_64.tar.gz
 ```
 
-`.github/workflows/linux.yml` is the exact recipe GitHub uses for the releases, on Ubuntu 22.04.
+GitHub no longer builds or tests RustCord for Linux.
 
 </details>
 
@@ -912,7 +913,7 @@ rustcord-uninstall.exe /S [--delete-data]
 | `apps/setup` | The Windows installer and uninstaller |
 | `packaging/linux` | The Linux package: desktop entry, install script, packing script |
 | `packaging/macos` | The macOS app bundle and .dmg, and the smoke test GitHub runs on it |
-| `packaging/winget`, `bucket` | The winget manifests and the Scoop bucket, which `package-managers.yml` brings up to date for every release |
+| `packaging/winget`, `bucket` | The winget manifests and the Scoop bucket (for Windows, no longer kept up to date) |
 | `crates/discord` | Discord's data models, REST client with rate-limit pacing, gateway |
 | `crates/voice` | Voice calls, camera and Go Live, with end-to-end encryption |
 | `crates/rencord` | Plugin API, built-in plugins and the theme translator |

@@ -467,6 +467,12 @@ pub struct VoicePrefs {
     /// "Enable overlay clickable regions": widgets made clickable in game
     /// (and notifications) take clicks while the overlay is locked.
     pub overlay_clickable: bool,
+    /// Turns the overlay on and off from anywhere, on macOS: a key (0: none) and modifiers,
+    /// as the lock shortcut's.
+    pub overlay_switch_key: u32,
+    pub overlay_switch_mods: u32,
+    /// Notifications pop in and fade out in the overlay.
+    pub overlay_animations: bool,
     /// Overlay notifications: "Messages" (a notice for each text message
     /// notification) and "Welcome" (a notice when the overlay opens).
     pub overlay_notify_messages: bool,
@@ -541,6 +547,10 @@ impl Default for VoicePrefs {
             overlay_lock_key: 0xc0,
             overlay_lock_mods: 4,
             overlay_clickable: true,
+            // Ctrl + Shift + O.
+            overlay_switch_key: 0x4f,
+            overlay_switch_mods: 6,
+            overlay_animations: true,
             overlay_notify_messages: true,
             overlay_notify_welcome: true,
             overlay_widgets: OverlayLayout::default(),
@@ -551,6 +561,11 @@ impl Default for VoicePrefs {
 
 impl VoicePrefs {
     /// Whether the Game Overlay shows over a game (its program's file name).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn overlay_switch_key(&self) -> Option<(u32, u32)> {
+        (self.overlay_switch_key != 0).then_some((self.overlay_switch_key, self.overlay_switch_mods))
+    }
+
     pub fn overlay_on_for(&self, exe: &str) -> bool {
         !self.overlay_off_games.iter().any(|g| g.exe == exe)
     }
@@ -596,6 +611,9 @@ impl VoicePrefs {
         self.overlay_lock_key = old.overlay_lock_key;
         self.overlay_lock_mods = old.overlay_lock_mods;
         self.overlay_clickable = old.overlay_clickable;
+        self.overlay_switch_key = old.overlay_switch_key;
+        self.overlay_switch_mods = old.overlay_switch_mods;
+        self.overlay_animations = old.overlay_animations;
         self.overlay_notify_messages = old.overlay_notify_messages;
         self.overlay_notify_welcome = old.overlay_notify_welcome;
         self.overlay_widgets = old.overlay_widgets;
