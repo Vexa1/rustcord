@@ -9,6 +9,9 @@ pub const FRAMES: usize = 16_384;
 /// More programs than this at once are streamed, or not, by the general rule.
 const PROGRAMS: usize = 128;
 
+/// Whoever played this many frames ago still counts as playing.
+const LATELY: u64 = 96_000;
+
 /// One loop of stereo sound. Each place knows the moment it was written for, so what is old
 /// reads as silence and nothing ever has to be wiped.
 struct Loop {
@@ -49,7 +52,8 @@ struct Program {
     /// The sound server's number for it (0: nobody).
     client: AtomicU32,
     pid: AtomicI32,
-    playing: AtomicBool,
+    /// The moment after what it played last (0: nothing yet).
+    played: AtomicU64,
     /// Its sound goes into the stream.
     streamed: AtomicBool,
 }
@@ -91,14 +95,16 @@ impl Choice {
 pub struct Mix {
     all: Loop,
     streamed: Loop,
+    /// The moment everybody's sound came last.
+    now: AtomicU64,
     programs: [Program; PROGRAMS],
     choice: Mutex<Choice>,
 }
 
 impl Mix {
     pub const fn new() -> Self {
-        const NOBODY: Program = Program { client: AtomicU32::new(0), pid: AtomicI32::new(0), playing: AtomicBool::new(false), streamed: AtomicBool::new(false) };
-        Self { all: Loop::new(), streamed: Loop::new(), programs: [const { NOBODY }; PROGRAMS], choice: Mutex::new(Choice::Without(Vec::new())) }
+        const NOBODY: Program = Program { client: AtomicU32::new(0), pid: AtomicI32::new(0), played: AtomicU64::new(0), streamed: AtomicBool::new(false) };
+        Self { all: Loop::new(), streamed: Loop::new(), now: AtomicU64::new(0), programs: [const { NOBODY }; PROGRAMS], choice: Mutex::new(Choice::Without(Vec::new())) }
     }
 
     fn program(&self, client: u32) -> Option<&Program> {
@@ -110,7 +116,7 @@ impl Mix {
         let choice = self.choice.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(program) = self.programs.iter().find(|program| program.client.load(Relaxed) == 0) {
             program.pid.store(pid, Relaxed);
-            program.playing.store(false, Relaxed);
+            program.played.store(0, Relaxed);
             program.streamed.store(choice.streams(pid), Relaxed);
             program.client.store(client, Relaxed);
         }
@@ -122,17 +128,26 @@ impl Mix {
         }
     }
 
-    pub fn playing(&self, client: u32, on: bool) {
-        if let Some(program) = self.program(client) {
-            program.playing.store(on, Relaxed);
+    /// The clock starts again from zero.
+    pub fn began(&self) {
+        self.now.store(0, Relaxed);
+        for program in &self.programs {
+            program.played.store(0, Relaxed);
         }
     }
 
-    /// The processes that use the device now, each once.
-    pub fn who(&self) -> Vec<i32> {
-        let mut pids: Vec<i32> = self.programs.iter().filter(|p| p.client.load(Relaxed) != 0 && p.playing.load(Relaxed)).map(|p| p.pid.load(Relaxed)).collect();
-        pids.sort_unstable();
-        pids.dedup();
+    /// The processes that have the device open, each once, and whether they play now. (Those
+    /// that don't yet count too: the choice has to be made before their first sound.)
+    pub fn who(&self) -> Vec<(i32, bool)> {
+        let now = self.now.load(Relaxed);
+        let plays = |program: &Program| {
+            let played = program.played.load(Relaxed);
+            played != 0 && now.saturating_sub(played) < LATELY
+        };
+        let mut pids: Vec<(i32, bool)> = self.programs.iter().filter(|p| p.client.load(Relaxed) != 0).map(|p| (p.pid.load(Relaxed), plays(p))).collect();
+        // (One that plays comes before its other places.)
+        pids.sort_unstable_by_key(|(pid, plays)| (*pid, !plays));
+        pids.dedup_by_key(|(pid, _)| *pid);
         pids
     }
 
@@ -150,7 +165,9 @@ impl Mix {
 
     /// One program's sound, for the moment it will be heard.
     pub fn played(&self, client: u32, start: u64, samples: &[f32]) {
-        if self.program(client).is_some_and(|program| program.streamed.load(Relaxed)) {
+        let Some(program) = self.program(client) else { return };
+        program.played.store(start + (samples.len() / 2) as u64, Relaxed);
+        if program.streamed.load(Relaxed) {
             self.streamed.write(start, samples, true);
         }
     }
@@ -158,6 +175,7 @@ impl Mix {
     /// Everybody's sound together.
     pub fn mixed(&self, start: u64, samples: &[f32]) {
         self.all.write(start, samples, false);
+        self.now.store(start, Relaxed);
     }
 
     /// Four channels a frame: everything, then what is streamed.
@@ -211,16 +229,17 @@ mod tests {
         mix.opened(7, 70);
         mix.opened(8, 70);
         mix.opened(9, 90);
-        assert!(mix.who().is_empty());
-        for client in [7, 8, 9] {
-            mix.playing(client, true);
-        }
-        assert_eq!(mix.who(), [70, 90]);
+        assert_eq!(mix.who(), [(70, false), (90, false)]);
+        mix.played(8, 0, &[0.0; 4]);
+        mix.mixed(0, &[0.0; 4]);
+        assert_eq!(mix.who(), [(70, true), (90, false)]);
+        mix.mixed(LATELY * 2, &[0.0; 4]);
+        assert_eq!(mix.who(), [(70, false), (90, false)]);
         mix.closed(9);
-        assert_eq!(mix.who(), [70]);
+        assert_eq!(mix.who(), [(70, false)]);
         // A place left is taken again.
         mix.opened(9, 91);
-        assert_eq!(mix.who(), [70]);
+        assert_eq!(mix.who(), [(70, false), (91, false)]);
     }
 
     #[test]

@@ -37,7 +37,7 @@ const INPUT: u32 = code(b"inpt");
 const OUTPUT: u32 = code(b"outp");
 
 /// RustCord's own properties, all text. Which programs are streamed ([`Choice`]), the
-/// processes that play now, and the real speakers' lasting name, kept here so that they can
+/// processes that have the device open (`1*`: and play now), and the real speakers' lasting name, kept here so that they can
 /// be given back whatever happened to RustCord.
 const CHOICE: u32 = code(b"rcch");
 const WHO: u32 = code(b"rcwh");
@@ -376,7 +376,7 @@ fn property(object: u32, address: Address, qualifier: Option<&str>, asked: Optio
         // Text (`cfst`) without a qualifier, each.
         (DEVICE, b"cust") => Some(Numbers(OWN.iter().flat_map(|own| [*own, code(b"cfst"), 0]).collect())),
         (DEVICE, _) if address.selector == CHOICE => text(&MIX.choice().write()),
-        (DEVICE, _) if address.selector == WHO => text(&MIX.who().iter().map(i32::to_string).collect::<Vec<_>>().join(",")),
+        (DEVICE, _) if address.selector == WHO => text(&MIX.who().iter().map(|(pid, plays)| format!("{pid}{}", if *plays { "*" } else { "" })).collect::<Vec<_>>().join(",")),
         (DEVICE, _) if address.selector == SPEAKERS => text(&REAL_SPEAKERS.lock().unwrap_or_else(|e| e.into_inner())),
 
         (HEARD | PLAYED, b"ownd") => Some(Numbers(Vec::new())),
@@ -622,28 +622,27 @@ extern "C" fn set(_: This, object: u32, _: i32, address: *const Address, _: u32,
     OK
 }
 
-extern "C" fn start(_: This, device: u32, client: u32) -> Status {
+extern "C" fn start(_: This, device: u32, _: u32) -> Status {
     if device != DEVICE {
         return BAD_OBJECT;
     }
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     if *running == 0 {
+        MIX.began();
         PERIODS.store(0, Ordering::Relaxed);
         // SAFETY: reads the clock.
         BEGAN.store(unsafe { mach_absolute_time() }, Ordering::Relaxed);
     }
     *running += 1;
-    MIX.playing(client, true);
     OK
 }
 
-extern "C" fn stop(_: This, device: u32, client: u32) -> Status {
+extern "C" fn stop(_: This, device: u32, _: u32) -> Status {
     if device != DEVICE {
         return BAD_OBJECT;
     }
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     *running = running.saturating_sub(1);
-    MIX.playing(client, false);
     OK
 }
 

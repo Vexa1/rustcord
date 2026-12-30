@@ -287,16 +287,21 @@ fn name(pid: i32) -> Option<String> {
     application(path).map(str::to_owned)
 }
 
-/// The processes that play into the driver now.
-fn who(ours: u32) -> Vec<i32> {
-    text(ours, WHO).unwrap_or_default().split(',').filter_map(|pid| pid.parse().ok()).collect()
+/// The processes that have the driver open, and whether they play now.
+fn who(ours: u32) -> Vec<(i32, bool)> {
+    let list = text(ours, WHO).unwrap_or_default();
+    list.split(',').filter_map(|pid| Some((pid.trim_end_matches('*').parse().ok()?, pid.ends_with('*')))).collect()
+}
+
+fn pids(who: Vec<(i32, bool)>) -> Vec<i32> {
+    who.into_iter().map(|(pid, _)| pid).collect()
 }
 
 /// The applications whose sound can be chosen, by name: those that play now, then the others
 /// that are open.
 pub fn applications() -> Vec<String> {
     let me = std::process::id() as i32;
-    let mut names: Vec<String> = find(OURS).map(who).unwrap_or_default().into_iter().filter(|pid| responsible(*pid) != me).filter_map(name).collect();
+    let mut names: Vec<String> = find(OURS).map(who).unwrap_or_default().into_iter().filter(|(pid, plays)| *plays && responsible(*pid) != me).filter_map(|(pid, _)| name(pid)).collect();
     names.sort_by_key(|name| name.to_lowercase());
     let mut open = open_applications(me);
     open.sort_by_key(|name| name.to_lowercase());
@@ -342,13 +347,13 @@ pub fn chosen() -> Option<Vec<String>> {
     CHOSEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// The choice as the driver takes it, for the processes that play now. RustCord, and what
+/// The choice as the driver takes it, for the processes that have it open. RustCord, and what
 /// works for it (a video's page), is never streamed.
-fn choice(playing: &[i32], mine: impl Fn(i32) -> bool, chosen: Option<&[String]>, name: impl Fn(i32) -> Option<String>) -> String {
+fn choice(there: &[i32], mine: impl Fn(i32) -> bool, chosen: Option<&[String]>, name: impl Fn(i32) -> Option<String>) -> String {
     let list = |sign: char, pids: Vec<i32>| format!("{sign}{}", pids.iter().map(i32::to_string).collect::<Vec<_>>().join(","));
     match chosen {
-        None => list('-', playing.iter().copied().filter(|pid| mine(*pid)).collect()),
-        Some(names) => list('+', playing.iter().copied().filter(|pid| !mine(*pid) && name(*pid).is_some_and(|name| names.contains(&name))).collect()),
+        None => list('-', there.iter().copied().filter(|pid| mine(*pid)).collect()),
+        Some(names) => list('+', there.iter().copied().filter(|pid| !mine(*pid) && name(*pid).is_some_and(|name| names.contains(&name))).collect()),
     }
 }
 
@@ -626,10 +631,10 @@ impl Tap {
         unsafe { (*(&raw const (*self.passing).turns)).load(Ordering::Relaxed) }
     }
 
-    /// Tells the driver which of the processes that play now are streamed.
+    /// Tells the driver which of the processes there are streamed.
     fn settle(&mut self) {
         let me = std::process::id() as i32;
-        let choice = choice(&who(self.ours), |pid| pid == me || responsible(pid) == me, chosen().as_deref(), name);
+        let choice = choice(&pids(who(self.ours)), |pid| pid == me || responsible(pid) == me, chosen().as_deref(), name);
         if choice != self.choice && set_text(self.ours, CHOICE, &choice) {
             self.choice = choice;
         }
@@ -753,22 +758,24 @@ mod tests {
         assert!(set_text(ours, SPEAKERS, "Test"));
         assert!(become_output(ours));
         let tone = std::env::temp_dir().join("rustcord-tone.wav");
-        std::fs::write(&tone, wav(12)).unwrap();
+        std::fs::write(&tone, wav(6)).unwrap();
         let loudest = |choice: &dyn Fn(&[i32]) -> String| {
             let mut player = Command::new("/usr/bin/afplay").arg("-d").arg(&tone).spawn().unwrap();
             let pid = player.id() as i32;
             let me = std::process::id() as i32;
-            let there = wait(Duration::from_secs(10), || who(ours).iter().any(|pid| *pid != me));
-            let now: Vec<_> = who(ours).into_iter().map(|pid| (pid, name(pid))).collect();
+            let there = wait(Duration::from_secs(10), || who(ours).contains(&(pid, true)));
+            let now: Vec<_> = who(ours).into_iter().map(|(pid, plays)| (pid, plays, name(pid))).collect();
             println!("me: {me}, afplay: {pid} ({:?}), playing: {now:?}, peak: {}, choice: {:?}, output: {:?}", player.try_wait(), peak.load(Ordering::Relaxed), text(ours, CHOICE), default_output());
             assert!(there);
-            assert!(set_text(ours, CHOICE, &choice(&who(ours))));
+            assert!(set_text(ours, CHOICE, &choice(&pids(who(ours)))));
+            // (What was on its way before that.)
+            std::thread::sleep(Duration::from_millis(300));
             peak.store(0, Ordering::Relaxed);
             println!("{:?}", player.wait());
             peak.load(Ordering::Relaxed)
         };
         let all = loudest(&|_| "-".into());
-        let none = loudest(&|playing| choice(playing, |_| true, None, |_| None));
+        let none = loudest(&|there| choice(there, |_| true, None, |_| None));
         // SAFETY: as in `Tap`.
         unsafe {
             AudioDeviceStop(ours, id);
