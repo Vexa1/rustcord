@@ -2589,7 +2589,7 @@ impl RustCord {
             self.settings_open = true;
         } else if !menu_open && self.profile_more.is_none() && ((area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.profile = None;
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::features::PROFILE_CLOSED), (user_id, self.frame())));
+            crate::features::note_profile_closed(ctx, user_id);
         }
     }
 

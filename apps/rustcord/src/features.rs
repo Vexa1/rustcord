@@ -504,7 +504,21 @@ impl PendingUpload {
 }
 
 /// Whose profile card a click elsewhere closed, and in which frame.
-pub const PROFILE_CLOSED: &str = "profile_closed";
+const PROFILE_CLOSED: &str = "profile_closed";
+
+/// Remembers that a click elsewhere closed `user`'s profile card in this frame.
+pub fn note_profile_closed(ctx: &egui::Context, user: Id) {
+    // (Asked for first: egui's data is locked while it's written to, and asking
+    // the context for anything in there waits for that lock forever.)
+    let frame = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PROFILE_CLOSED), (user, frame)));
+}
+
+/// Whether `user`'s profile card was closed by the click being handled now.
+fn profile_just_closed(ctx: &egui::Context, user: Id) -> bool {
+    let closed: Option<(Id, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(PROFILE_CLOSED)));
+    closed.is_some_and(|(id, frame)| id == user && frame + 1 >= ctx.cumulative_pass_nr())
+}
 
 pub struct ProfilePopout {
     pub user: User,
@@ -2265,10 +2279,9 @@ impl RustCord {
     pub fn click_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
         // (The card sees a click elsewhere too, and may have closed itself
         // for this very click already.)
-        let closed: Option<(Id, u64)> = self.ctx.data(|d| d.get_temp(egui::Id::new(PROFILE_CLOSED)));
         if self.profile.as_ref().is_some_and(|p| p.user.id == user.id) {
             self.profile = None;
-        } else if closed.is_none_or(|(id, frame)| id != user.id || frame + 1 < self.frame()) {
+        } else if !profile_just_closed(&self.ctx, user.id) {
             self.open_profile(user, guild, pos);
         }
     }
@@ -2539,6 +2552,24 @@ impl RustCord {
 mod tests {
     use super::merge_changed;
     use super::PendingUpload;
+
+    /// Closing a profile card used to stop the app for good: the frame was asked
+    /// for with egui's data locked. (On a thread, so that it fails, not hangs.)
+    #[test]
+    fn a_click_elsewhere_closes_a_profile_without_waiting_forever() {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (ctx, user, other) = (eframe::egui::Context::default(), super::Id(1), super::Id(2));
+            let before = super::profile_just_closed(&ctx, user);
+            super::note_profile_closed(&ctx, user);
+            let now = (super::profile_just_closed(&ctx, user), super::profile_just_closed(&ctx, other));
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |_| {});
+            }
+            let _ = done.send((before, now, super::profile_just_closed(&ctx, user)));
+        });
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok((false, (true, false), false)));
+    }
 
     /// The change log is for an update: a first install has seen it, settings
     /// from before there was one haven't.
