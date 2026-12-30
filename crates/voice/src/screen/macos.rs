@@ -446,8 +446,9 @@ mod tests {
             });
             let mut encoder = Encoder::new(settings, 1_000_000, &outlet).unwrap();
             assert_eq!(matches!(encoder, Encoder::VideoToolbox(_)), hardware);
+            // Small steps: OpenH264 takes a jump in brightness for a new scene, and sends a key frame.
             let mut encode = |step: u64, keyframe: bool| {
-                encoder.encode(settings, &grey(settings, 60 + step as u8 * 10), Duration::from_millis(step * 100), keyframe, &outlet).unwrap();
+                encoder.encode(settings, &grey(settings, 60 + step as u8 * 2), Duration::from_millis(step * 100), keyframe, &outlet).unwrap();
                 if let Encoder::VideoToolbox(encoder) = &mut encoder {
                     encoder.flush();
                 }
