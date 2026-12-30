@@ -4,7 +4,7 @@
 //! and the encoder and the preview take it from there: the processor never touches a pixel,
 //! so neither RustCord's memory nor its processor time grows with the picture.
 use super::{
-    AudioChunk, BACKGROUND_PREVIEW, Change, IN_FRONT, EncodedFrame, KEYFRAME_SECONDS, MAX_ENCODED_BYTES, NativeSource, PREVIEW_WIDTH,
+    AudioChunk, BACKGROUND_PREVIEW, Change, FRONT_PREVIEW, IN_FRONT, EncodedFrame, KEYFRAME_SECONDS, MAX_ENCODED_BYTES, NativeSource, PREVIEW_WIDTH,
     PreviewPacer, Settings, Shared, SourceId, affordable_size, audio_macos, camera, encode_due, encode_yuv, on_beat,
     preview_size, software_rate_change,
 };
@@ -376,9 +376,8 @@ pub(super) fn run(
             }
             continue;
         };
-        // (Shown as it is captured, in the graphics card's memory: as often as it is sent.)
         let shown_every = Duration::from_secs_f64(0.9 / f64::from(settings.fps));
-        let shown_every = if IN_FRONT.load(Ordering::Relaxed) { shown_every } else { shown_every.max(BACKGROUND_PREVIEW) };
+        let shown_every = shown_every.max(if IN_FRONT.load(Ordering::Relaxed) { FRONT_PREVIEW } else { BACKGROUND_PREVIEW });
         if preview_pacer.due(fresh, now, shown_every, preview_wanted) {
             let (width, height) = preview_size(settings.width as usize, settings.height as usize, PREVIEW_WIDTH);
             publisher.publish_surface(width, height, picture.clone())?;

@@ -82,6 +82,13 @@ struct GlowWinitRunning<'app> {
     /// RustCord: since when nothing of the window can be seen (macOS).
     covered: Option<Instant>,
 
+    /// RustCord: when each window last changed its shape or its place (see [`SETTLING`]).
+    moved: ViewportIdMap<Instant>,
+
+    /// RustCord: since when each window is (or isn't) in full screen against what winit was
+    /// told (see [`follow_fullscreen`]).
+    astray: ViewportIdMap<Instant>,
+
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
 }
@@ -97,6 +104,53 @@ pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// others whatever is asked of it. (Not at once: going
 /// back and forth between two windows would make it anew each time.)
 const COVERED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// RustCord: on macOS, going full screen (and back) goes on for about a second after the
+/// window has its new size: AppKit moves it to a desktop of its own and gives its view a
+/// new picture there, without a word to anyone. A frame that is skipped because it looks like
+/// the last one, or drawn for the view as it was, leaves garbage or an old picture on
+/// screen. So for this long every frame is drawn, for the view as it is by then.
+const SETTLING: std::time::Duration = std::time::Duration::from_millis(1800);
+/// RustCord: and there is a frame at least this often meanwhile.
+const SETTLING_FRAMES: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// RustCord: winit answers a change of full screen that was asked for in the middle of
+/// another by toggling again as soon as that one is over, which AppKit ignores at that
+/// moment: the window stayed in full screen for good while winit, and so the app, took it for
+/// a normal one. Whether the two agree; if they haven't for longer than any change
+/// takes, the window is toggled once more.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn follow_fullscreen(window: &Window, id: ViewportId, astray: &mut ViewportIdMap<Instant>) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    const LONGEST_CHANGE: std::time::Duration = std::time::Duration::from_millis(1200);
+    /// `NSWindowStyleMaskFullScreen`
+    const FULL_SCREEN: usize = 1 << 14;
+    let Ok(raw_window_handle::RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return true };
+    let wanted = window.fullscreen().is_some();
+    // SAFETY: the window's own view, on the main thread, where windows are drawn; its window
+    // is an NSWindow or nil, which is only sent messages every NSWindow takes.
+    unsafe {
+        let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+        let window: *mut AnyObject = msg_send![view, window];
+        if window.is_null() {
+            return true;
+        }
+        let style: usize = msg_send![window, styleMask];
+        if (style & FULL_SCREEN != 0) == wanted {
+            astray.remove(&id);
+            return true;
+        }
+        if astray.entry(id).or_insert_with(Instant::now).elapsed() >= LONGEST_CHANGE {
+            astray.remove(&id);
+            log::info!("the window's full screen is not as asked for ({wanted}): toggled again");
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![window, toggleFullScreen: nil];
+        }
+    }
+    false
+}
 
 /// RustCord: it has been given back, and is made again by the next [`change_gl_context`].
 static WINDOW_LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -259,6 +313,9 @@ struct Viewport {
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<egui_winit::State>,
+
+    /// RustCord: the size `gl_surface` was last given (see [`fit_surface`]).
+    surface_size: Option<[u32; 2]>,
 }
 
 // ----------------------------------------------------------------------------
@@ -493,6 +550,8 @@ impl<'app> GlowWinitApp<'app> {
             pace: Default::default(),
             live: None,
             covered: None,
+            moved: Default::default(),
+            astray: Default::default(),
             display: None,
         }))
     }
@@ -746,6 +805,8 @@ impl<'app> GlowWinitRunning<'app> {
             live: live_at,
             #[cfg(target_os = "macos")]
             covered,
+            moved,
+            astray,
             ..
         } = self;
         let playing = live_at.is_some_and(|at| at.elapsed().as_secs() < 1);
@@ -781,6 +842,18 @@ impl<'app> GlowWinitRunning<'app> {
         let has_child = viewport_id == ViewportId::ROOT && viewports.len() > 1;
         on_screen.retain(|id, _| viewports.contains_key(id));
         pace.retain(|id, _| viewports.contains_key(id));
+        moved.retain(|id, at| viewports.contains_key(id) && at.elapsed() < SETTLING);
+        astray.retain(|id, _| viewports.contains_key(id));
+        #[cfg(target_os = "macos")]
+        for (id, viewport) in viewports.iter() {
+            if viewport.window.as_ref().is_some_and(|window| !follow_fullscreen(window, *id, astray)) {
+                integration.egui_ctx.request_repaint_after(SETTLING_FRAMES);
+            }
+        }
+        let settling = moved.contains_key(&viewport_id);
+        if settling {
+            integration.egui_ctx.request_repaint_after_for(SETTLING_FRAMES, viewport_id);
+        }
 
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
@@ -826,7 +899,7 @@ impl<'app> GlowWinitRunning<'app> {
                 last.look.shown = false;
             }
         }
-        let unchanged = hidden || textures_delta.is_empty()
+        let unchanged = hidden || !settling && textures_delta.is_empty()
             && !viewport
                 .actions_requested
                 .contains(&ActionRequested::Screenshot)
@@ -857,6 +930,8 @@ impl<'app> GlowWinitRunning<'app> {
                 change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
                 frame_timer.resume();
             }
+
+            fit_surface(gl_surface, current_gl_context.as_ref(), &mut viewport.surface_size, screen_size_in_pixels, settling);
 
             painter.clear(screen_size_in_pixels, clear_color);
 
@@ -1000,7 +1075,7 @@ impl<'app> GlowWinitRunning<'app> {
         let GlutinWindowContext { viewports, current_gl_context, not_current_gl_context, .. } = &mut *glutin;
         let mut uploaded = false;
         for id in showing {
-            let (Some(last), Some(viewport)) = (self.on_screen.get_mut(&id), viewports.get(&id)) else { continue };
+            let (Some(last), Some(viewport)) = (self.on_screen.get_mut(&id), viewports.get_mut(&id)) else { continue };
             let (Some(window), Some(gl_surface)) = (&viewport.window, &viewport.gl_surface) else { continue };
             let size: [u32; 2] = window.inner_size().into();
             if size != last.look.size || window.is_minimized() == Some(true) {
@@ -1010,6 +1085,8 @@ impl<'app> GlowWinitRunning<'app> {
             if !std::mem::replace(&mut uploaded, true) {
                 live::upload(&mut painter);
             }
+            let settling = self.moved.get(&id).is_some_and(|at| at.elapsed() < SETTLING);
+            fit_surface(gl_surface, current_gl_context.as_ref(), &mut viewport.surface_size, size, settling);
             painter.clear(size, last.look.clear_color);
             let step = Instant::now();
             let pixels_per_point = last.look.pixels_per_point;
@@ -1104,6 +1181,13 @@ impl<'app> GlowWinitRunning<'app> {
         ) {
             if let Some(viewport_id) = viewport_id {
                 self.on_screen.remove(&viewport_id);
+            }
+        }
+
+        if cfg!(target_os = "macos") && matches!(event, E::Resized(_) | E::ScaleFactorChanged { .. } | E::Occluded(false)) {
+            if let Some(viewport_id) = viewport_id {
+                self.moved.insert(viewport_id, Instant::now());
+                self.integration.egui_ctx.request_repaint_of(viewport_id);
             }
         }
 
@@ -1204,6 +1288,24 @@ impl<'app> GlowWinitRunning<'app> {
         } else {
             EventResult::Wait
         }
+    }
+}
+
+/// RustCord: the window's surface as big as what is about to be drawn into it. (The window
+/// can have a new size before the event that says so has come.)
+fn fit_surface(
+    gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
+    context: Option<&glutin::context::PossiblyCurrentContext>,
+    known: &mut Option<[u32; 2]>,
+    size: [u32; 2],
+    settling: bool,
+) {
+    if *known == Some(size) && !settling {
+        return;
+    }
+    if let (Some(context), Some(width), Some(height)) = (context, NonZeroU32::new(size[0]), NonZeroU32::new(size[1])) {
+        gl_surface.resize(context, width, height);
+        *known = Some(size);
     }
 }
 
@@ -1399,6 +1501,7 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
+                surface_size: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
             },
@@ -1594,8 +1697,9 @@ impl GlutinWindowContext {
         let width_px = NonZeroU32::new(physical_size.width).unwrap_or(NonZeroU32::MIN);
         let height_px = NonZeroU32::new(physical_size.height).unwrap_or(NonZeroU32::MIN);
 
-        if let Some(viewport) = self.viewports.get(&viewport_id) {
+        if let Some(viewport) = self.viewports.get_mut(&viewport_id) {
             if let Some(gl_surface) = &viewport.gl_surface {
+                viewport.surface_size = Some(physical_size.into());
                 change_gl_context(
                     &mut self.current_gl_context,
                     &mut self.not_current_gl_context,
@@ -1739,6 +1843,7 @@ fn initialize_or_update_viewport(
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
+                surface_size: None,
             })
         }
 
@@ -1888,6 +1993,8 @@ fn render_immediate_viewport(
             viewport.builder.title
         );
     }
+
+    fit_surface(gl_surface, Some(current_gl_context), &mut viewport.surface_size, screen_size_in_pixels, false);
 
     egui_glow::painter::clear(
         painter.borrow().gl(),

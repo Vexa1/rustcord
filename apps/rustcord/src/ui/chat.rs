@@ -3589,6 +3589,10 @@ impl RustCord {
                 }
                 // Discord keeps ~30 px between the last message and the box.
                 ui.add_space(23.0);
+                // (Those of messages let go since.)
+                if heights.len() > 2 * cm.list.len() + 200 {
+                    heights.retain(|id, _| cm.list.binary_search_by_key(id, |m| m.id).is_ok());
+                }
                 ui.data_mut(|d| d.insert_temp(heights_id, (width, std::sync::Arc::new(heights))));
                 let at_bottom = viewport.bottom() >= ui.cursor().top() - origin - 2.0;
                 // For auto_ack: scrolled up, the channel isn't read yet (as in Discord).

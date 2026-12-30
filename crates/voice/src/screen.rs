@@ -96,6 +96,11 @@ static IN_FRONT: AtomicBool = AtomicBool::new(true);
 /// which the stream needs more.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const BACKGROUND_PREVIEW: std::time::Duration = std::time::Duration::from_millis(100);
+/// And this often in front. Each one paints the whole window anew, which on a Retina screen
+/// is more work for the graphics card than capturing and encoding together; who streams
+/// looks at the real thing, and 30 a second show that all is well.
+#[cfg(target_os = "macos")]
+const FRONT_PREVIEW: std::time::Duration = std::time::Duration::from_millis(30);
 
 pub(crate) fn set_in_front(front: bool) {
     IN_FRONT.store(front, Ordering::Relaxed);

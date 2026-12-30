@@ -1717,7 +1717,7 @@ impl RustCord {
             for w in self.watching.iter_mut() {
                 w.fullscreen = false;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.set_call_fullscreen(false);
         }
     }
 

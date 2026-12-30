@@ -724,6 +724,7 @@ impl RustCord {
         self.share_picker_ui(ctx);
         self.stream_card_ui(ctx);
         if self.call_popout.is_none() {
+            self.follow_window_fullscreen(ctx);
             self.watching_fullscreen_ui(ctx);
             self.watching_pip_ui(ctx);
             self.camera_fullscreen_ui(ctx);

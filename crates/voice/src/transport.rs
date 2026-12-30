@@ -374,17 +374,15 @@ fn camera_feedback(
     rate: &mut crate::video::Rate,
     history: &mut crate::video::History,
     rtx_ssrc: u32,
-    next_keyframe: &mut Instant,
+    key_requests: &mut crate::video::KeyRequests,
 ) {
     let now = Instant::now();
     rate.observe(feedback.loss, feedback.bitrate);
-    let missing = if rtx_ssrc != 0 { history.request(&feedback.nacks, now) } else { !feedback.nacks.is_empty() };
-    if feedback.keyframe || missing {
+    history.request(&feedback.nacks, now);
+    // (With no way to send a packet again, a keyframe has to do.)
+    if feedback.keyframe || (rtx_ssrc == 0 && !feedback.nacks.is_empty()) {
         video.stats.keyframe_request();
-    }
-    if (feedback.keyframe || missing) && now >= *next_keyframe {
-        video.keyframe.store(true, std::sync::atomic::Ordering::Release);
-        *next_keyframe = now + Duration::from_millis(500);
+        key_requests.request(now);
     }
 }
 
@@ -846,7 +844,7 @@ pub(crate) async fn run(
     let mut outgoing = crate::video::Pacer::new();
     let mut history = crate::video::History::default();
     let mut rate = crate::video::Rate::new(250_000, Instant::now());
-    let mut next_keyframe = Instant::now();
+    let mut key_requests = crate::video::KeyRequests::new();
     let mut video_random = [0; 4];
     getrandom::fill(&mut video_random).map_err(|_| "Voice random initialization failed")?;
     let mut video_sequence = u16::from_be_bytes([video_random[0], video_random[1]]);
@@ -1066,7 +1064,7 @@ pub(crate) async fn run(
                             && let Some(source) = &video
                             && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc)
                         {
-                            camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut next_keyframe);
+                            camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut key_requests);
                             continue;
                         }
                         let arrivals = receivers.has_sources().then_some(&mut transport_feedback);
@@ -1235,6 +1233,9 @@ pub(crate) async fn run(
                 if let Some(source) = &mut video {
                     if video_secure && let Some(target) = rate.tick(now) {
                         source.bitrate.store(target, Atomic::Release);
+                    }
+                    if video_secure && key_requests.due(now) {
+                        source.keyframe.store(true, Atomic::Release);
                     }
                     if video_secure && !video_announced {
                         invalidate_camera(source);
@@ -1415,7 +1416,7 @@ pub(crate) async fn run(
                     && let Some(source) = &video
                     && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc)
                 {
-                    camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut next_keyframe);
+                    camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut key_requests);
                     continue;
                 }
                 let deafened = controls.borrow().deafened;

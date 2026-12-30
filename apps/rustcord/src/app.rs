@@ -661,6 +661,7 @@ pub struct RustCord {
     /// Incoming calls you dismissed here (their popup stays away).
     pub dismissed_calls: std::collections::HashSet<Id>,
     pub call_popout: Option<Box<crate::ui::call_popout::CallPopout>>,
+    pub(crate) full_window: crate::ui::call_popout::FullWindow,
     /// Voice & Video preferences, device list, mic test and call view menus.
     pub voice_ui: crate::voice_call::VoiceUi,
     /// The soundboard picker, the servers' sounds and sounds waiting to play.
@@ -1192,6 +1193,7 @@ impl RustCord {
             call_check: None,
             dismissed_calls: Default::default(),
             call_popout: None,
+            full_window: Default::default(),
             voice_ui: crate::voice_call::VoiceUi::load(),
             soundboard: Default::default(),
             rpc_activities: Default::default(),
@@ -6524,6 +6526,12 @@ impl eframe::App for RustCord {
         self.update_tray();
         self.follow_device_theme();
         self.auto_ack(ctx);
+        // (At the bottom nothing you're looking at moves when the oldest messages go.)
+        for ch in [self.current_channel, self.split_thread()].into_iter().flatten() {
+            if ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("chat_at_bottom", ch.0)))) == Some(true) && !self.scroll_marks.borrow().contains_key(&ch) {
+                self.store.compact_shown(ch);
+            }
+        }
         if self.screen == Screen::Main {
             self.track_navigation();
         }

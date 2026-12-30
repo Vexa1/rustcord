@@ -17,8 +17,22 @@ pub const MAX_MESSAGES_PER_CHANNEL: usize = 300;
 /// How far past [`MAX_MESSAGES_PER_CHANNEL`] a channel you left may be
 /// before it is trimmed back (see `Store::compact_unviewed`).
 const COMPACT_SLACK: usize = 100;
+/// Today's messages stay loaded past that, up to this many. Every one of them is looked at
+/// for every frame of the chat: a busy channel left open over a day grew to many thousands,
+/// and RustCord slower by the hour.
+const MOST_OF_TODAY: usize = 1000;
+/// How many of those are kept once there are more, so that it isn't done for each message.
+const SOME_OF_TODAY: usize = 600;
 /// A channel no pane has drawn for this long counts as left.
 const UNVIEWED: Duration = Duration::from_secs(10);
+
+/// How many of a channel's messages, from the oldest on, needn't stay in memory: those past
+/// the cap that aren't today's, and of today's those past theirs.
+fn old_messages(list: &[Message], today: Id) -> usize {
+    let older = list.partition_point(|m| m.id < today);
+    let older = if list.len() > MOST_OF_TODAY { older.max(list.len() - SOME_OF_TODAY) } else { older };
+    list.len().saturating_sub(MAX_MESSAGES_PER_CHANNEL).min(older)
+}
 
 /// A page of messages (any order) merged into a sorted list in one pass:
 /// one inserted at a time, an older page moved the whole list along for
@@ -3153,7 +3167,7 @@ impl Store {
             if shown || cm.loading || cm.list.len() <= MAX_MESSAGES_PER_CHANNEL + COMPACT_SLACK {
                 continue;
             }
-            let mut cut = (cm.list.len() - MAX_MESSAGES_PER_CHANNEL).min(cm.list.partition_point(|m| m.id < today));
+            let mut cut = old_messages(&cm.list, today);
             if let Some(a) = anchor(id) {
                 cut = cut.min(cm.list.partition_point(|m| m.id < a));
             }
@@ -3164,6 +3178,21 @@ impl Store {
                 cm.list.drain(..cut);
                 cm.has_more = true;
             }
+        }
+    }
+
+    /// A channel on screen, showing its newest messages: the oldest of very many go (they
+    /// come back a page at a time when you scroll up to them).
+    pub fn compact_shown(&mut self, channel: Id) {
+        let Some(cm) = self.messages.get_mut(&channel) else { return };
+        if cm.list.len() <= MOST_OF_TODAY || cm.loading || cm.newer {
+            return;
+        }
+        let kept = cm.list.iter().position(keep_message).unwrap_or(usize::MAX);
+        let cut = (cm.list.len() - SOME_OF_TODAY).min(kept);
+        if cut > 0 {
+            cm.list.drain(..cut);
+            cm.has_more = true;
         }
     }
 
@@ -3217,9 +3246,8 @@ impl Store {
         let shown = cm.viewed.is_some_and(|v| v.elapsed() < UNVIEWED);
         if cm.list.len() > MAX_MESSAGES_PER_CHANNEL && !shown {
             let today = today_start_id();
-            let older = cm.list.partition_point(|m| m.id < today);
             let kept = cm.list.iter().position(keep_message).unwrap_or(usize::MAX);
-            let extra = (cm.list.len() - MAX_MESSAGES_PER_CHANNEL).min(older).min(kept);
+            let extra = old_messages(&cm.list, today).min(kept);
             if extra > 0 {
                 cm.list.drain(..extra);
                 cm.has_more = true;
@@ -4656,6 +4684,39 @@ mod tests {
         let mut store = Store::default();
         store.add_page(ch, Page::Around(Id(3)), rpage(1..=17));
         assert!(!store.messages[&ch].has_more);
+    }
+
+    #[test]
+    fn a_channel_open_all_day_does_not_grow_without_end() {
+        let mut store = Store::default();
+        let (shown, other) = (Id(1), Id(2));
+        let first = today_start_id().0 + 1;
+        for ch in [shown, other] {
+            store.messages.entry(ch).or_default().loaded = true;
+        }
+        let mut most = 0;
+        for i in 0..5000 {
+            for ch in [shown, other] {
+                assert!(store.insert_message(Message { id: Id(first + i), channel_id: ch, ..Default::default() }));
+            }
+            store.messages.get_mut(&shown).unwrap().viewed = Some(Instant::now());
+            store.compact_shown(shown);
+            most = most.max(store.messages[&shown].list.len()).max(store.messages[&other].list.len());
+        }
+        assert_eq!(most, MOST_OF_TODAY);
+        for ch in [shown, other] {
+            let cm = &store.messages[&ch];
+            assert!(cm.list.len() >= SOME_OF_TODAY && cm.has_more && cm.list.last().unwrap().id == Id(first + 4999));
+        }
+        // What wasn't sent yet stays, with everything after it.
+        let cm = store.messages.get_mut(&shown).unwrap();
+        cm.list[10].meta.failed = true;
+        let unsent = cm.list[10].id;
+        for i in 5000..6500 {
+            store.insert_message(Message { id: Id(first + i), channel_id: shown, ..Default::default() });
+            store.compact_shown(shown);
+        }
+        assert_eq!(store.messages[&shown].list[0].id, unsent);
     }
 
     #[test]

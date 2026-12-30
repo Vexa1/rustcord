@@ -197,9 +197,13 @@ impl Encoder {
         // SAFETY: immutable constants of the framework.
         let (average, limits) = unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
         let set = self.set(average, cf::int(i32::try_from(bits).unwrap_or(i32::MAX)).0);
-        // Bursts: at most half more than the average over any second (in bytes).
-        let (bytes, second) = (cf::int(i32::try_from(u64::from(bits) * 3 / 16).unwrap_or(i32::MAX)), cf::float(1.0));
-        self.set(limits, cf::array(&[bytes.0, second.0]).0);
+        // Bursts: at most half more than the average over any second, and twice it over any
+        // tenth, so that a key frame doesn't hold up the pictures after it. (In bytes.)
+        let bytes = |tenths: u64| cf::int(i32::try_from(u64::from(bits) * tenths / 80).unwrap_or(i32::MAX));
+        let (long, second, short, tenth) = (bytes(15), cf::float(1.0), bytes(2), cf::float(0.1));
+        if !self.set(limits, cf::array(&[long.0, second.0, short.0, tenth.0]).0) {
+            self.set(limits, cf::array(&[long.0, second.0]).0);
+        }
         set
     }
 
@@ -402,6 +406,46 @@ mod tests {
             shown += 1;
         }
         assert!(shown >= 30, "only {shown} of 60 pictures came through");
+    }
+
+    /// Key frames of a screen full of detail, one asked for every second: each has to be gone
+    /// (at two and a half times the rate) before many more pictures come.
+    #[test]
+    fn a_key_frame_is_no_burden() {
+        let bit_rate = 10_500_000;
+        let config = Config { width: 1920, height: 1080, fps: 60, bit_rate, keyframe_seconds: 5 };
+        let (send, receive) = mpsc::channel();
+        let mut encoder = Encoder::new(config, move |encoded| send.send(encoded).unwrap()).unwrap();
+        let pages: Vec<PixelBuffer> = (0..4usize)
+            .map(|page| {
+                PixelBuffer::nv12(1920, 1080, |y, stride, uv, _| {
+                    uv.fill(128);
+                    for (row, line) in y.chunks_mut(stride).enumerate() {
+                        for (x, pixel) in line.iter_mut().enumerate() {
+                            // Lines of strokes, about as dense as text.
+                            let stroke = ((x + page) / 2 * 7919 + row / 2 * 104_729) % 11;
+                            *pixel = if row % 20 < 12 && stroke < 3 { 220 } else { 40 };
+                        }
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        for step in 0..240u64 {
+            encoder.encode(&pages[step as usize / 4 % 4], Duration::from_micros(16_667 * step), step % 60 == 0).unwrap();
+        }
+        encoder.flush();
+        let hardware = encoder.hardware();
+        drop(encoder);
+        let sizes: Vec<_> = receive.iter().map(|e| e.unwrap()).map(|e| (e.keyframe, e.data.len())).collect();
+        let keys: Vec<_> = sizes.iter().filter(|(key, _)| *key).map(|(_, size)| size / 1000).collect();
+        let total: usize = sizes.iter().map(|(_, size)| size).sum();
+        println!("key frames of {keys:?} kB, {} kbit/s in all, video hardware: {hardware}", total * 8 / 4 / 1000);
+        assert_eq!(sizes.len(), 240);
+        if hardware {
+            let longest = keys[1..].iter().max().copied().unwrap_or(0) * 1000 * 8 * 1000 / (bit_rate as usize * 5 / 2);
+            assert!(longest < 350, "a key frame takes {longest} ms to send");
+        }
     }
 
     /// A stream held to a low bitrate is encoded smaller than it is captured: every

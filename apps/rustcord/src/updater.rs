@@ -54,17 +54,19 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+// (This copy's own releases: the original RustCord's lack what is only here, and updating to
+// one would take it away without a word.)
 /// The latest published (not draft, not pre-release) release.
-const LATEST: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Vexa1/rustcord/releases/latest";
 /// The newest published releases, betas included (for "Get beta updates").
-const RECENT: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases?per_page=20";
+const RECENT: &str = "https://api.github.com/repos/Vexa1/rustcord/releases?per_page=20";
 /// The public page that redirects to the latest release's tag: read when the
 /// API's allowance (60 an hour per address without a login) is used up (#275),
 /// and opened by the green button of a copy that doesn't update itself.
-pub const LATEST_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases/latest";
+pub const LATEST_PAGE: &str = "https://github.com/Vexa1/rustcord/releases/latest";
 /// Where downloads come from (nothing else is installed).
-const DOWNLOADS: &str = "https://github.com/VRonGitHub/RustCord/releases/download/";
-pub const RELEASES_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases";
+const DOWNLOADS: &str = "https://github.com/Vexa1/rustcord/releases/download/";
+pub const RELEASES_PAGE: &str = "https://github.com/Vexa1/rustcord/releases";
 /// RustCord's GitHub page (Settings → About → GitHub).
 pub const REPO_PAGE: &str = "https://github.com/VRonGitHub/RustCord";
 /// The public half of RustCord's update key. A download is installed only
@@ -779,7 +781,10 @@ async fn latest(client: &reqwest::Client, betas: bool) -> Result<(String, serde_
     let offline = |e: reqwest::Error| crate::i18n::trf("Couldn't reach GitHub ({e})", &[("e", &e)]);
     let no_version = || crate::i18n::tr("GitHub's answer had no version in it").to_string();
     let answer = client.get(if betas { RECENT } else { LATEST }).header("Accept", "application/vnd.github+json").send().await.map_err(offline)?;
-    let release: serde_json::Value = if matches!(answer.status().as_u16(), 403 | 429) {
+    let release: serde_json::Value = if answer.status() == reqwest::StatusCode::NOT_FOUND {
+        // (No release yet.)
+        return Err(no_version());
+    } else if matches!(answer.status().as_u16(), 403 | 429) {
         // (The page only leads to the latest full release: a beta waits for
         // the next check.)
         log::info!("updater: GitHub's API allowance is used up, reading the release page instead");
@@ -1076,7 +1081,7 @@ mod tests {
 
     #[test]
     fn the_release_page_names_the_latest_release() {
-        let r = release_at("https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.48").unwrap();
+        let r = release_at("https://github.com/Vexa1/rustcord/releases/tag/v0.4.48").unwrap();
         assert_eq!(r["tag_name"], "v0.4.48");
         let urls: Vec<&str> = r["assets"].as_array().unwrap().iter().filter_map(|a| a["browser_download_url"].as_str()).collect();
         let (setup, archive) = if cfg!(target_arch = "aarch64") {
@@ -1086,13 +1091,13 @@ mod tests {
         };
         for file in [setup, archive] {
             for suffix in ["", ".sha256", ".sig"] {
-                let url = format!("https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/{file}{suffix}");
+                let url = format!("https://github.com/Vexa1/rustcord/releases/download/v0.4.48/{file}{suffix}");
                 assert!(urls.contains(&url.as_str()));
             }
         }
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
+        assert!(urls.contains(&"https://github.com/Vexa1/rustcord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
         // (Not redirected: no tag, no release.)
-        assert!(release_at("https://github.com/VRonGitHub/RustCord/releases/latest").is_none());
+        assert!(release_at("https://github.com/Vexa1/rustcord/releases/latest").is_none());
         assert!(release_at("https://example.com/releases/tag/v9").is_none());
     }
     use super::{named_version, newer, release_at, signed_by, update_message, work_dir, Status, UPDATE_KEY};
@@ -1248,12 +1253,12 @@ mod tests {
     #[test]
     fn release_pages_open_without_asking_only_when_they_are_rustcords() {
         let page = super::release_page("0.4.50-beta.1");
-        assert_eq!(page, "https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.50-beta.1");
+        assert_eq!(page, "https://github.com/Vexa1/rustcord/releases/tag/v0.4.50-beta.1");
         assert!(super::is_release_page(&page));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v"));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v1/../../../evil"));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v1.0?x=https://evil"));
-        assert!(!super::is_release_page("https://github.com/someone/RustCord/releases/tag/v0.4.50"));
+        assert!(!super::is_release_page("https://github.com/Vexa1/rustcord/releases/tag/v"));
+        assert!(!super::is_release_page("https://github.com/Vexa1/rustcord/releases/tag/v1/../../../evil"));
+        assert!(!super::is_release_page("https://github.com/Vexa1/rustcord/releases/tag/v1.0?x=https://evil"));
+        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.50"));
     }
 
     #[test]

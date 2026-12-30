@@ -497,7 +497,7 @@ pub(crate) async fn run_stream(
         None => (None, None),
     };
     let mut receivers = Receivers::default();
-    let mut next_keyframe = Instant::now();
+    let mut key_requests = crate::video::KeyRequests::new();
     let mut mixer = crate::stream_audio_receive::Audio::default();
     let mut sync = crate::stream_sync::Sync::default();
     let mut next_sink_wants = Instant::now();
@@ -562,7 +562,7 @@ pub(crate) async fn run_stream(
     let mut sequence = u16::from_be_bytes([random[0], random[1]]);
     let mut rtx_sequence = u16::from_be_bytes([random[2], random[3]]);
     let mut history = crate::video::History::default();
-    let mut rate = crate::video::Rate::new(
+    let mut rate = crate::video::Rate::starting(
         video
             .as_ref()
             .map_or(250_000, |video| video.settings.bit_rate()),
@@ -740,6 +740,13 @@ pub(crate) async fn run_stream(
                 }
                 if secure && let Some(video) = &video && let Some(target) = rate.tick_stream(now) {
                     video.bitrate.store(target, Ordering::Release);
+                }
+                // (While one is still going out, another would only stand behind it.)
+                if secure && !outgoing_keyframe && let Some(video) = &video && key_requests.due(now) {
+                    video.keyframe.store(true, Ordering::Release);
+                    if key_requests.trouble(now) {
+                        rate.struggle();
+                    }
                 }
                 if secure && !announced {
                     invalidate_stream(&mut video, &mut share_audio);
@@ -935,7 +942,7 @@ pub(crate) async fn run_stream(
                 let Some(video) = video.as_mut() else { continue };
                 let before = std::mem::replace(&mut video.settings, settings);
                 // Starts at the new quality's rate, as a new stream does.
-                rate = crate::video::Rate::new(settings.bit_rate(), Instant::now());
+                rate = crate::video::Rate::starting(settings.bit_rate(), Instant::now());
                 video.bitrate.store(rate.target, Ordering::Release);
                 if settings.audio != before.audio {
                     share_audio = share_encoder(settings.audio)?;
@@ -975,17 +982,11 @@ pub(crate) async fn run_stream(
                     if announced && dave.ready && !dave.transitioning() && video.ready.load(Ordering::Acquire) {
                         let now = Instant::now();
                         rate.observe(feedback.loss, feedback.bitrate);
-                        let missing = if rtx_ssrc != 0 {
-                            history.request(&feedback.nacks, now)
-                        } else {
-                            !feedback.nacks.is_empty()
-                        };
-                        if feedback.keyframe || missing {
+                        history.request(&feedback.nacks, now);
+                        // (With no way to send a packet again, a key frame has to do.)
+                        if feedback.keyframe || (rtx_ssrc == 0 && !feedback.nacks.is_empty()) {
                             stats.keyframe_request();
-                        }
-                        if (feedback.keyframe || missing) && now >= next_keyframe {
-                            video.keyframe.store(true, Ordering::Release);
-                            next_keyframe = now + Duration::from_millis(500);
+                            key_requests.request(now);
                         }
                     }
                     continue;
