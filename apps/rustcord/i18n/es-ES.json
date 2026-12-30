@@ -4219,7 +4219,7 @@
   "Voice disconnected: {r}": "Voz desconectada: {r}",
   "Voice message recording stopped.": "La grabación del mensaje de voz se ha detenido.",
   "Voice needs a real account (this is the demo).": "La voz necesita una cuenta real (esto es la demo).",
-  "Voice reconnecting: the stream stopped.": "Reconectando la voz: la transmisión se detuvo.",
+  "Voice reconnecting: the stream comes back by itself.": "Reconectando la voz: la transmisión volverá sola.",
   "Voice server": "Servidor de voz",
   "Volume: {n}%": "Volumen: {n} %",
   "Vote": "Votar",

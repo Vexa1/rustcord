@@ -4220,7 +4220,7 @@
   "Voice disconnected: {r}": "Η φωνή αποσυνδέθηκε: {r}",
   "Voice message recording stopped.": "Η καταγραφή ηχητικού μηνύματος διακόπηκε.",
   "Voice needs a real account (this is the demo).": "Η φωνή χρειάζεται πραγματικό λογαριασμό (αυτό είναι το demo).",
-  "Voice reconnecting: the stream stopped.": "Επανασύνδεση φωνής: η ζωντανή ροή σταμάτησε.",
+  "Voice reconnecting: the stream comes back by itself.": "Επανασύνδεση φωνής: η ζωντανή ροή θα επανέλθει μόνη της.",
   "Voice server": "Διακομιστής φωνής",
   "Volume: {n}%": "Ένταση: {n}%",
   "Vote": "Ψήφος",

@@ -503,6 +503,23 @@ impl PendingUpload {
     }
 }
 
+/// Whose profile card a click elsewhere closed, and in which frame.
+const PROFILE_CLOSED: &str = "profile_closed";
+
+/// Remembers that a click elsewhere closed `user`'s profile card in this frame.
+pub fn note_profile_closed(ctx: &egui::Context, user: Id) {
+    // (Asked for first: egui's data is locked while it's written to, and asking
+    // the context for anything in there waits for that lock forever.)
+    let frame = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PROFILE_CLOSED), (user, frame)));
+}
+
+/// Whether `user`'s profile card was closed by the click being handled now.
+fn profile_just_closed(ctx: &egui::Context, user: Id) -> bool {
+    let closed: Option<(Id, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(PROFILE_CLOSED)));
+    closed.is_some_and(|(id, frame)| id == user && frame + 1 >= ctx.cumulative_pass_nr())
+}
+
 pub struct ProfilePopout {
     pub user: User,
     pub guild: Option<Id>,
@@ -1335,7 +1352,7 @@ pub struct StatusUndo {
 }
 
 impl RustCord {
-    fn frame(&self) -> u64 {
+    pub(crate) fn frame(&self) -> u64 {
         self.ctx.cumulative_pass_nr()
     }
 
@@ -1939,25 +1956,66 @@ impl RustCord {
         crate::presence::status_emoji(cs, |id| self.store.guilds.values().flat_map(|g| &g.guild.emojis).find(|e| e.id == Some(id)).cloned())
     }
 
-    /// Resting the pointer on a channel / DM for a moment starts loading its
-    /// messages, so they're usually there by the time you click.
+    /// The pointer on a channel or DM reads the page you last saw there from
+    /// disk; resting there for a moment, or the press of a click, asks for the
+    /// newest one too. It's usually there by the time the click ends.
     pub fn hover_prefetch(&mut self, channel: Id) {
-        let is_text = self.store.channels.get(&channel).is_some_and(|c| discord::model::channel_kind::is_text(c.kind));
-        if !is_text {
+        const REST: std::time::Duration = std::time::Duration::from_millis(80);
+        if !self.store.channels.get(&channel).is_some_and(|c| discord::model::channel_kind::is_text(c.kind)) {
             return;
         }
-        match self.hover_prefetch {
-            Some((c, since)) if c == channel => {
-                if since.elapsed() >= std::time::Duration::from_millis(150) {
-                    self.ensure_loaded(channel);
-                } else {
-                    self.ctx.request_repaint_after(std::time::Duration::from_millis(160));
-                }
-            }
+        let since = match self.hover_prefetch {
+            Some((c, since)) if c == channel => since,
             _ => {
-                self.hover_prefetch = Some((channel, std::time::Instant::now()));
-                self.ctx.request_repaint_after(std::time::Duration::from_millis(160));
+                let now = std::time::Instant::now();
+                self.hover_prefetch = Some((channel, now));
+                self.warm_channels(vec![channel]);
+                now
             }
+        };
+        if since.elapsed() >= REST || self.ctx.input(|i| i.pointer.primary_pressed()) {
+            self.ensure_loaded(channel);
+        } else {
+            self.ctx.request_repaint_after(REST - since.elapsed());
+        }
+    }
+
+    /// The same for a server's icon: the channel it opens on.
+    pub fn hover_prefetch_guild(&mut self, guild: Id) {
+        if self.current_guild == Some(guild) {
+            return;
+        }
+        if let Some(channel) = self.landing_channel(Some(guild)) {
+            self.hover_prefetch(channel);
+            // Its people too, the first time.
+            let none = self.store.list_id_for(channel).is_some_and(|key| !self.store.member_lists.contains_key(&key));
+            let asked = self.store.messages.get(&channel).is_some_and(|cm| cm.loading || !cm.from_cache);
+            if none && asked && !self.member_windows.contains_key(&self.store.member_list_channel(channel)) {
+                self.subscribe_members(channel);
+            }
+        }
+    }
+
+    /// Have the pages last seen in the newest DMs and in the channels your
+    /// servers open on ready in memory, so that they show the moment they're
+    /// clicked. Only what's on disk already is read: Discord isn't asked for
+    /// anything until one is opened.
+    pub fn warm_recent(&mut self) {
+        const EACH: usize = 12;
+        let mut channels: Vec<Id> = self.store.dm_list().iter().copied().take(EACH).collect();
+        let servers: Vec<Id> = self.last_channel.keys().copied().flatten().collect();
+        let mut landing: Vec<Id> = servers.into_iter().filter_map(|g| self.landing_channel(Some(g))).collect();
+        // The servers something happened in last come first.
+        landing.sort_by_key(|c| std::cmp::Reverse(self.store.channels.get(c).and_then(|c| c.last_message_id)));
+        channels.extend(landing.into_iter().take(EACH));
+        self.warm_channels(channels);
+    }
+
+    fn warm_channels(&mut self, mut channels: Vec<Id>) {
+        let Some(account) = self.account.filter(|_| !self.demo) else { return };
+        channels.retain(|c| !self.store.messages.contains_key(c) && self.store.can_open_unasked(*c));
+        if !channels.is_empty() {
+            self.backend.send(Command::WarmMessages { account, channels });
         }
     }
 
@@ -2209,7 +2267,23 @@ impl RustCord {
         }
         // (A reply to their status left unfinished last time is forgotten.)
         self.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(("status_reply", user.id.0))));
+        // (Clear of the window's bottom, so the card doesn't climb as its
+        // sections arrive.)
+        let bottom = self.ctx.screen_rect().bottom() - 480.0;
+        let pos = Pos2::new(pos.x, pos.y.min(bottom.max(0.0)));
         self.profile = Some(ProfilePopout { user, guild, pos, opened_frame: self.frame(), dm_draft: String::new() });
+    }
+
+    /// Someone's avatar or name was clicked: their profile opens at `pos`, or
+    /// closes if it is the one that's open.
+    pub fn click_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
+        // (The card sees a click elsewhere too, and may have closed itself
+        // for this very click already.)
+        if self.profile.as_ref().is_some_and(|p| p.user.id == user.id) {
+            self.profile = None;
+        } else if !profile_just_closed(&self.ctx, user.id) {
+            self.open_profile(user, guild, pos);
+        }
     }
 
     // ---- GIFs ---------------------------------------------------------------
@@ -2478,6 +2552,24 @@ impl RustCord {
 mod tests {
     use super::merge_changed;
     use super::PendingUpload;
+
+    /// Closing a profile card used to stop the app for good: the frame was asked
+    /// for with egui's data locked. (On a thread, so that it fails, not hangs.)
+    #[test]
+    fn a_click_elsewhere_closes_a_profile_without_waiting_forever() {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (ctx, user, other) = (eframe::egui::Context::default(), super::Id(1), super::Id(2));
+            let before = super::profile_just_closed(&ctx, user);
+            super::note_profile_closed(&ctx, user);
+            let now = (super::profile_just_closed(&ctx, user), super::profile_just_closed(&ctx, other));
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |_| {});
+            }
+            let _ = done.send((before, now, super::profile_just_closed(&ctx, user)));
+        });
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok((false, (true, false), false)));
+    }
 
     /// The change log is for an update: a first install has seen it, settings
     /// from before there was one haven't.

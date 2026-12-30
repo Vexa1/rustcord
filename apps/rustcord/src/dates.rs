@@ -482,6 +482,13 @@ pub fn weekday(t: &impl Datelike) -> &'static str {
     nth(calendar_of(locale()).weekdays, ENGLISH_WEEKDAYS, t.weekday().num_days_from_sunday() as usize)
 }
 
+/// Its short name, for a calendar's head ("Sat", "sam.").
+pub fn weekday_short(t: &impl Datelike) -> &'static str {
+    let loc = locale();
+    let list = if loc.weekdays_short_alone.is_empty() { loc.weekdays_short } else { loc.weekdays_short_alone };
+    nth(list, "Sun|Mon|Tue|Wed|Thu|Fri|Sat", t.weekday().num_days_from_sunday() as usize)
+}
+
 // ---- Shared strings for what is drawn every frame ------------------------------
 
 /// What [`cached`] makes of a moment.

@@ -4235,7 +4235,7 @@
   "Voice disconnected: {r}": "Голосовое подключение разорвано: {r}",
   "Voice message recording stopped.": "Запись голосового сообщения остановлена.",
   "Voice needs a real account (this is the demo).": "Для голоса нужен настоящий аккаунт (это демо).",
-  "Voice reconnecting: the stream stopped.": "Голос переподключается: трансляция остановилась.",
+  "Voice reconnecting: the stream comes back by itself.": "Голос переподключается: трансляция возобновится сама.",
   "Voice server": "Голосовой сервер",
   "Volume: {n}%": "Громкость: {n}%",
   "Vote": "Проголосовать",

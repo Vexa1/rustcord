@@ -11,17 +11,32 @@
 //!
 //! It works on 10 ms at 48 kHz, split into three bands as WebRTC does on desktop, and adds
 //! about 9 ms to the microphone path.
+//!
+//! While the speakers have been silent for a while there is no echo to look for, and it
+//! rests: the microphone then only takes the same 9 ms, so nothing jumps when it starts
+//! again with the next sound.
 use crate::Frame;
 use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// 10 ms at 48 kHz: the canceller's frame.
 const HOP: usize = 480;
+/// What the canceller delays the microphone by, in samples.
+const DELAY: usize = 423;
+/// Silent frames from the speakers after which it rests: a second, twice the longest echo
+/// it can find.
+const SILENT: u32 = 50;
 
 pub(crate) struct Canceller {
     apm: AudioProcessing,
     /// The 10 ms being processed: sonora reads and writes separate buffers.
     scratch: [f32; HOP],
+    /// How many frames in a row the speakers have played nothing.
+    silent: u32,
+    /// Whether the last frame passed by the canceller.
+    resting: bool,
+    /// The microphone's last samples, for when they do.
+    delayed: [f32; DELAY],
 }
 impl Default for Canceller {
     fn default() -> Self {
@@ -45,12 +60,22 @@ impl Default for Canceller {
                 .render_config(mono)
                 .build(),
             scratch: [0.0; HOP],
+            silent: 0,
+            resting: false,
+            delayed: [0.0; DELAY],
         }
     }
 }
 impl Canceller {
     /// 20 ms the speakers played.
     pub fn played(&mut self, frame: &Frame) {
+        // (Below -80 dBFS no speaker makes an echo a microphone hears.)
+        let silent = frame.iter().all(|sample| sample.abs() < 1e-4);
+        self.silent = if silent { self.silent.saturating_add(1) } else { 0 };
+        if self.silent >= SILENT {
+            // Left out here as its microphone frame is below: the two stay in step.
+            return;
+        }
         for hop in frame.chunks_exact(HOP) {
             // Nothing changes the played audio, so its copy is discarded. (Only an invalid
             // stream format fails, and this one is fixed.)
@@ -59,6 +84,27 @@ impl Canceller {
     }
     /// 20 ms of microphone, with the echo taken out in place.
     pub fn capture(&mut self, frame: &mut Frame) {
+        let rest = self.silent >= SILENT;
+        let mut late = [0.0; 960];
+        late[..DELAY].copy_from_slice(&self.delayed);
+        late[DELAY..].copy_from_slice(&frame[..960 - DELAY]);
+        self.delayed.copy_from_slice(&frame[960 - DELAY..]);
+        let changed = std::mem::replace(&mut self.resting, rest) != rest;
+        if rest && !changed {
+            *frame = late;
+            return;
+        }
+        self.cancel(frame);
+        if changed {
+            // From one to the other within the frame.
+            for (index, (sample, late)) in frame.iter_mut().zip(&late).enumerate() {
+                let part = index as f32 / 959.0;
+                let part = if rest { part } else { 1.0 - part };
+                *sample += (late - *sample) * part;
+            }
+        }
+    }
+    fn cancel(&mut self, frame: &mut Frame) {
         for hop in frame.chunks_exact_mut(HOP) {
             self.scratch.copy_from_slice(hop);
             let _ = self.apm.process_capture_f32(&[&self.scratch], &mut [hop]);
@@ -130,6 +176,42 @@ mod tests {
         let alone = 4 * 48_000 + 4_800..5 * 48_000;
         let kept = energy_db(&out[alone.clone()]) - energy_db(&mic[alone]);
         assert!(kept.abs() < 1.0, "your voice changed by {kept:.1} dB");
+    }
+
+    #[test]
+    fn rests_while_nobody_else_is_heard_and_hears_the_next_echo() {
+        let (far, echo) = test_call(3, 80);
+        let mut canceller = Canceller::default();
+        let run = |canceller: &mut Canceller, from: usize| {
+            let mut out = Vec::new();
+            for k in from..from + 50 {
+                canceller.played(&frame(&far, k));
+                let mut heard = frame(&echo, k);
+                canceller.capture(&mut heard);
+                out.extend_from_slice(&heard);
+            }
+            energy_db(&echo[from * 960..(from + 50) * 960]) - energy_db(&out)
+        };
+        run(&mut canceller, 0);
+        run(&mut canceller, 50);
+        // Three seconds in which only you talk: a steady 1 kHz tone comes through whole.
+        let tone = |n: usize| 0.05 * (2.0 * std::f32::consts::PI * 1_000.0 * n as f32 / 48_000.0).sin();
+        let mut out = Vec::new();
+        for k in 0..150 {
+            canceller.played(&[0.0; 960]);
+            let mut voice: Frame = std::array::from_fn(|i| tone(k * 960 + i));
+            canceller.capture(&mut voice);
+            assert_eq!(canceller.resting, k >= 49);
+            out.extend_from_slice(&voice);
+        }
+        for second in out[48_000 / 2..].chunks_exact(4_800) {
+            let level = energy_db(second) - energy_db(&[0.05 / std::f32::consts::SQRT_2]);
+            assert!(level.abs() < 1.5, "your voice at {level:.1} dB");
+        }
+        // They talk again: the room is still known.
+        let removed = run(&mut canceller, 100);
+        // (19.6 dB if it never rests.)
+        assert!(removed > 18.0, "the echo is only {removed:.1} dB quieter");
     }
 
     #[test]

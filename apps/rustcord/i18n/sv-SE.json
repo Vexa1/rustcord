@@ -4210,7 +4210,7 @@
   "Voice disconnected: {r}": "Rösten kopplades från: {r}",
   "Voice message recording stopped.": "Inspelning av röstmeddelande stoppades.",
   "Voice needs a real account (this is the demo).": "Röst kräver ett riktigt konto (det här är demon).",
-  "Voice reconnecting: the stream stopped.": "Rösten återansluter: streamen stoppades.",
+  "Voice reconnecting: the stream comes back by itself.": "Rösten återansluter: streamen kommer tillbaka av sig själv.",
   "Voice server": "Röstserver",
   "Volume: {n}%": "Volym: {n} %",
   "Vote": "Rösta",

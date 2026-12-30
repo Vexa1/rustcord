@@ -37,6 +37,7 @@ use crate::{
 };
 
 use super::{
+    live,
     epi_integration, event_loop_context,
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
@@ -75,6 +76,19 @@ struct GlowWinitRunning<'app> {
     /// RustCord: when each viewport's next frame may start (see [`Pace`]).
     pace: ViewportIdMap<Pace>,
 
+    /// RustCord: when a video was last painted without the UI (see [`live`]).
+    live: Option<Instant>,
+
+    /// RustCord: since when nothing of the window can be seen (macOS).
+    covered: Option<Instant>,
+
+    /// RustCord: when each window last changed its shape or its place (see [`SETTLING`]).
+    moved: ViewportIdMap<Instant>,
+
+    /// RustCord: since when each window is (or isn't) in full screen against what winit was
+    /// told (see [`follow_fullscreen`]).
+    astray: ViewportIdMap<Astray>,
+
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
 }
@@ -83,6 +97,104 @@ struct GlowWinitRunning<'app> {
 /// the window's monitor's. A test aid: a test window on a 60 Hz screen can
 /// stand in for one on a faster screen.
 pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// RustCord: on macOS, a window that nothing of has been seen for this long (covered,
+/// minimized, on another desktop) gives its picture's memory back until it shows again: one
+/// buffer of the window's size of the five there are on macOS 14, whose AppKit keeps the
+/// others whatever is asked of it. (Not at once: going
+/// back and forth between two windows would make it anew each time.)
+const COVERED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// RustCord: on macOS, going full screen (and back) goes on for about a second after the
+/// window has its new size: AppKit moves it to a desktop of its own and gives its view a
+/// new picture there, without a word to anyone. A frame that is skipped because it looks like
+/// the last one, or drawn for the view as it was, leaves garbage or an old picture on
+/// screen. So for this long every frame is drawn, for the view as it is by then.
+const SETTLING: std::time::Duration = std::time::Duration::from_millis(1800);
+/// RustCord: and there is a frame at least this often meanwhile.
+const SETTLING_FRAMES: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// RustCord: a window whose full screen isn't as winit was told (see [`follow_fullscreen`]).
+struct Astray {
+    since: Instant,
+    /// When that was last looked at.
+    seen: Instant,
+    wanted: bool,
+}
+
+/// RustCord: winit answers a change of full screen that was asked for in the middle of
+/// another by toggling again as soon as that one is over, which AppKit ignores at that
+/// moment: the window stayed in full screen for good while winit, and so the app, took it for
+/// a normal one. Whether the two agree; if they haven't for longer than any change
+/// takes, the window is toggled once more.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn follow_fullscreen(window: &Window, id: ViewportId, astray: &mut ViewportIdMap<Astray>) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    const LONGEST_CHANGE: std::time::Duration = std::time::Duration::from_millis(1200);
+    /// `NSWindowStyleMaskFullScreen`
+    const FULL_SCREEN: usize = 1 << 14;
+    let Ok(raw_window_handle::RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return true };
+    let wanted = window.fullscreen().is_some();
+    // SAFETY: the window's own view, on the main thread, where windows are drawn; its window
+    // is an NSWindow or nil, which is only sent messages every NSWindow takes.
+    unsafe {
+        let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+        let window: *mut AnyObject = msg_send![view, window];
+        if window.is_null() {
+            return true;
+        }
+        let style: usize = msg_send![window, styleMask];
+        if (style & FULL_SCREEN != 0) == wanted {
+            astray.remove(&id);
+            return true;
+        }
+        // (Looked at every [`SETTLING_FRAMES`] while it lasts: after a pause, or when something
+        // else is wanted by now, it is another change, with its own time.)
+        let now = Instant::now();
+        let this = astray.entry(id).or_insert(Astray { since: now, seen: now, wanted });
+        if this.wanted != wanted || now.duration_since(this.seen) > SETTLING_FRAMES * 5 {
+            *this = Astray { since: now, seen: now, wanted };
+        }
+        this.seen = now;
+        if now.duration_since(this.since) >= LONGEST_CHANGE {
+            astray.remove(&id);
+            log::info!("the window's full screen is not as asked for ({wanted}): toggled again");
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![window, toggleFullScreen: nil];
+        }
+    }
+    false
+}
+
+/// RustCord: it has been given back, and is made again by the next [`change_gl_context`].
+static WINDOW_LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// RustCord: gives the window's picture back. What shows until the first new one is `color`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn let_go_of_window(context: &glutin::context::PossiblyCurrentContext, window: &Window, [r, g, b, _]: [f32; 4]) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, msg_send_id, rc::Retained};
+    let glutin::context::PossiblyCurrentContext::Cgl(context) = context;
+    if context.make_current_surfaceless().is_err() {
+        return;
+    }
+    WINDOW_LET_GO.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Ok(raw_window_handle::RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let [r, g, b] = [r, g, b].map(f64::from);
+    // SAFETY: the window's own view, on the main thread, where windows are drawn; a view's
+    // window is an NSWindow or nil, which takes messages and does nothing.
+    unsafe {
+        let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+        let window: *mut AnyObject = msg_send![view, window];
+        let color: Retained<AnyObject> = msg_send_id![class!(NSColor), colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
+        if !window.is_null() {
+            let _: () = msg_send![window, setBackgroundColor: &*color];
+        }
+    }
+}
 
 /// RustCord: frames are paced to the display. The pointer's every move (500 or
 /// 1000 a second) would otherwise run the UI, where the display only shows a
@@ -109,6 +221,10 @@ struct Pace {
 struct OnScreen {
     look: Look,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// `shapes` as painted, kept while a video plays (see [`live`]), and
+    /// [`egui_glow::Painter::uploaded`] when they were.
+    primitives: Option<Vec<egui::ClippedPrimitive>>,
+    uploaded: u64,
     at: Instant,
 }
 
@@ -213,6 +329,9 @@ struct Viewport {
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<egui_winit::State>,
+
+    /// RustCord: the size `gl_surface` was last given (see [`fit_surface`]).
+    surface_size: Option<[u32; 2]>,
 }
 
 // ----------------------------------------------------------------------------
@@ -358,6 +477,13 @@ impl<'app> GlowWinitApp<'app> {
                 });
         }
 
+        {
+            let event_loop_proxy = self.repaint_proxy.lock().clone();
+            live::set_wake(move || {
+                event_loop_proxy.send_event(UserEvent::LiveVideo).ok();
+            });
+        }
+
         #[cfg(feature = "accesskit")]
         {
             let event_loop_proxy = self.repaint_proxy.lock().clone();
@@ -438,6 +564,10 @@ impl<'app> GlowWinitApp<'app> {
             app,
             on_screen: Default::default(),
             pace: Default::default(),
+            live: None,
+            covered: None,
+            moved: Default::default(),
+            astray: Default::default(),
             display: None,
         }))
     }
@@ -497,6 +627,10 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
         } else {
             Ok(EventResult::Wait)
         }
+    }
+
+    fn paint_live(&mut self) -> crate::Result<Option<Instant>> {
+        self.running.as_mut().map_or(Ok(None), |running| running.paint_live())
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
@@ -612,7 +746,8 @@ impl<'app> GlowWinitRunning<'app> {
 
         // RustCord: see [`Pace`].
         if let Some(pace) = self.pace.get(&viewport_id) {
-            if Instant::now() < pace.next && self.on_screen.contains_key(&viewport_id) {
+            let kept = self.on_screen.contains_key(&viewport_id) || WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed);
+            if Instant::now() < pace.next && kept {
                 return Ok(EventResult::RepaintAt(window_id, pace.next));
             }
         }
@@ -662,6 +797,10 @@ impl<'app> GlowWinitRunning<'app> {
         // paints nothing between the clear colour and egui), so a frame that
         // looks like the one on screen makes no GL calls at all.
 
+        // RustCord: videos' newest pictures (see [`live`]).
+        let live_textures = live::upload(&mut self.painter.borrow_mut());
+        live::forget_nested();
+
         // ------------------------------------------------------------
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
@@ -679,8 +818,14 @@ impl<'app> GlowWinitRunning<'app> {
             painter,
             on_screen,
             pace,
+            live: live_at,
+            #[cfg(target_os = "macos")]
+            covered,
+            moved,
+            astray,
             ..
         } = self;
+        let playing = live_at.is_some_and(|at| at.elapsed().as_secs() < 1);
 
         let mut glutin = glutin.borrow_mut();
         let mut painter = painter.borrow_mut();
@@ -713,6 +858,18 @@ impl<'app> GlowWinitRunning<'app> {
         let has_child = viewport_id == ViewportId::ROOT && viewports.len() > 1;
         on_screen.retain(|id, _| viewports.contains_key(id));
         pace.retain(|id, _| viewports.contains_key(id));
+        moved.retain(|id, at| viewports.contains_key(id) && at.elapsed() < SETTLING);
+        astray.retain(|id, _| viewports.contains_key(id));
+        #[cfg(target_os = "macos")]
+        for (id, viewport) in viewports.iter() {
+            if viewport.window.as_ref().is_some_and(|window| !follow_fullscreen(window, *id, astray)) {
+                integration.egui_ctx.request_repaint_after(SETTLING_FRAMES);
+            }
+        }
+        let settling = moved.contains_key(&viewport_id);
+        if settling {
+            integration.egui_ctx.request_repaint_after_for(SETTLING_FRAMES, viewport_id);
+        }
 
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
@@ -740,6 +897,13 @@ impl<'app> GlowWinitRunning<'app> {
         // Update shared textures without tessellating or swapping the
         // hidden root. Invalidate its cached frame for when it comes back.
         let hidden = has_child && !look.shown && on_screen.contains_key(&viewport_id);
+        #[cfg(target_os = "macos")]
+        let hidden = hidden || !has_child && viewport_id == ViewportId::ROOT && covered.is_some_and(|since| since.elapsed() >= COVERED_GRACE) && {
+            if let Some(context) = current_gl_context.as_ref().filter(|_| !WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed)) {
+                let_go_of_window(context, &window, clear_color);
+            }
+            WINDOW_LET_GO.load(std::sync::atomic::Ordering::Relaxed)
+        };
         if hidden {
             for (id, delta) in &textures_delta.set {
                 painter.set_texture(*id, delta);
@@ -751,10 +915,11 @@ impl<'app> GlowWinitRunning<'app> {
                 last.look.shown = false;
             }
         }
-        let unchanged = hidden || textures_delta.is_empty()
+        let unchanged = hidden || !settling && textures_delta.is_empty()
             && !viewport
                 .actions_requested
                 .contains(&ActionRequested::Screenshot)
+            && (live_textures.is_empty() || !shapes.iter().any(|clipped| live::uses(&clipped.shape, &live_textures)))
             && on_screen
                 .get(&viewport_id)
                 .is_some_and(|last| last.shows(&look, &shapes));
@@ -765,6 +930,8 @@ impl<'app> GlowWinitRunning<'app> {
                 OnScreen {
                     look,
                     shapes: shapes.clone(),
+                    primitives: None,
+                    uploaded: 0,
                     at: Instant::now(),
                 },
             );
@@ -780,6 +947,8 @@ impl<'app> GlowWinitRunning<'app> {
                 frame_timer.resume();
             }
 
+            fit_surface(gl_surface, current_gl_context.as_ref(), &mut viewport.surface_size, screen_size_in_pixels, settling);
+
             painter.clear(screen_size_in_pixels, clear_color);
 
             let step = Instant::now();
@@ -790,6 +959,10 @@ impl<'app> GlowWinitRunning<'app> {
                 &textures_delta,
             );
             egui_glow::painter::PaintCounts::add_time(&counts.paint_us, step);
+            if let Some(last) = on_screen.get_mut(&viewport_id).filter(|_| playing) {
+                last.primitives = Some(clipped_primitives);
+                last.uploaded = painter.uploaded();
+            }
         } else {
             egui_glow::painter::PaintCounts::add_time(&counts.check_us, step);
         }
@@ -888,6 +1061,75 @@ impl<'app> GlowWinitRunning<'app> {
         }
     }
 
+    /// RustCord: see [`live`].
+    fn paint_live(&mut self) -> Result<Option<Instant>> {
+        let (ids, nested) = live::waiting();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        if nested {
+            self.integration.egui_ctx.request_repaint();
+            return Ok(None);
+        }
+        let showing: Vec<ViewportId> = self
+            .on_screen
+            .iter()
+            .filter(|(_, last)| last.look.shown && last.shapes.iter().any(|clipped| live::uses(&clipped.shape, &ids)))
+            .map(|(id, _)| *id)
+            .collect();
+        // (None: the pictures wait for the next frame of the UI.)
+        let Some(next) = showing.iter().filter_map(|id| self.pace.get(id)).map(|pace| pace.next).max() else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        if started < next {
+            return Ok(Some(next));
+        }
+        let interval = self.frame_interval(showing[0]);
+        let mut glutin = self.glutin.borrow_mut();
+        let mut painter = self.painter.borrow_mut();
+        let GlutinWindowContext { viewports, current_gl_context, not_current_gl_context, .. } = &mut *glutin;
+        let mut uploaded = false;
+        for id in showing {
+            let (Some(last), Some(viewport)) = (self.on_screen.get_mut(&id), viewports.get_mut(&id)) else { continue };
+            let (Some(window), Some(gl_surface)) = (&viewport.window, &viewport.gl_surface) else { continue };
+            let size: [u32; 2] = window.inner_size().into();
+            if size != last.look.size || window.is_minimized() == Some(true) {
+                continue;
+            }
+            change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
+            if !std::mem::replace(&mut uploaded, true) {
+                live::upload(&mut painter);
+            }
+            let settling = self.moved.get(&id).is_some_and(|at| at.elapsed() < SETTLING);
+            fit_surface(gl_surface, current_gl_context.as_ref(), &mut viewport.surface_size, size, settling);
+            painter.clear(size, last.look.clear_color);
+            let step = Instant::now();
+            let pixels_per_point = last.look.pixels_per_point;
+            let primitives = last.primitives.get_or_insert_with(|| self.integration.egui_ctx.tessellate(last.shapes.clone(), pixels_per_point));
+            if last.uploaded == painter.uploaded() {
+                painter.paint_again(size, pixels_per_point, primitives);
+            } else {
+                painter.paint_primitives(size, pixels_per_point, primitives);
+                last.uploaded = painter.uploaded();
+            }
+            egui_glow::painter::PaintCounts::add_time(&egui_glow::painter::PAINTED.paint_us, step);
+            let work = started.elapsed();
+            let step = Instant::now();
+            if let Some(context) = current_gl_context.as_ref() {
+                gl_surface.swap_buffers(context)?;
+            }
+            egui_glow::painter::PaintCounts::add_time(&egui_glow::painter::PAINTED.swap_us, step);
+            last.at = Instant::now();
+            if let Some(pace) = self.pace.get_mut(&id) {
+                let lead = pace.work.max(work) * 5 / 4 + std::time::Duration::from_micros(1500);
+                pace.next = last.at + interval.saturating_sub(lead);
+            }
+        }
+        self.live = Some(Instant::now());
+        Ok(None)
+    }
+
     /// RustCord: how often the display under the viewport shows a new frame
     /// (looked up again every few seconds: the window may have moved).
     fn frame_interval(&mut self, viewport_id: ViewportId) -> std::time::Duration {
@@ -958,6 +1200,13 @@ impl<'app> GlowWinitRunning<'app> {
             }
         }
 
+        if cfg!(target_os = "macos") && matches!(event, E::Resized(_) | E::ScaleFactorChanged { .. } | E::Occluded(false)) {
+            if let Some(viewport_id) = viewport_id {
+                self.moved.insert(viewport_id, Instant::now());
+                self.integration.egui_ctx.request_repaint_of(viewport_id);
+            }
+        }
+
         match event {
             winit::event::WindowEvent::Focused(new_focused) => {
                 glutin.focused_viewport = new_focused.then(|| viewport_id).flatten();
@@ -972,6 +1221,14 @@ impl<'app> GlowWinitRunning<'app> {
                         repaint_asap = true;
                         glutin.resize(viewport_id, *physical_size);
                     }
+                }
+            }
+
+            // RustCord: see [`COVERED_GRACE`].
+            winit::event::WindowEvent::Occluded(covered) if cfg!(target_os = "macos") && viewport_id == Some(ViewportId::ROOT) => {
+                self.covered = covered.then(Instant::now);
+                if *covered {
+                    self.integration.egui_ctx.request_repaint_after(COVERED_GRACE + std::time::Duration::from_millis(50));
                 }
             }
 
@@ -1050,12 +1307,38 @@ impl<'app> GlowWinitRunning<'app> {
     }
 }
 
+/// RustCord: the window's surface as big as what is about to be drawn into it. (The window
+/// can have a new size before the event that says so has come.)
+fn fit_surface(
+    gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
+    context: Option<&glutin::context::PossiblyCurrentContext>,
+    known: &mut Option<[u32; 2]>,
+    size: [u32; 2],
+    settling: bool,
+) {
+    if *known == Some(size) && !settling {
+        return;
+    }
+    if let (Some(context), Some(width), Some(height)) = (context, NonZeroU32::new(size[0]), NonZeroU32::new(size[1])) {
+        gl_surface.resize(context, width, height);
+        *known = Some(size);
+    }
+}
+
 fn change_gl_context(
     current_gl_context: &mut Option<glutin::context::PossiblyCurrentContext>,
     not_current_gl_context: &mut Option<glutin::context::NotCurrentContext>,
     gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
 ) {
     crate::profile_function!();
+
+    // RustCord: (glutin can't be asked what is current while nothing is.)
+    if WINDOW_LET_GO.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if let Some(context) = current_gl_context {
+            context.make_current(gl_surface).unwrap();
+            return;
+        }
+    }
 
     if !cfg!(target_os = "windows") {
         // According to https://github.com/emilk/egui/issues/4289
@@ -1234,6 +1517,7 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
+                surface_size: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
             },
@@ -1429,8 +1713,9 @@ impl GlutinWindowContext {
         let width_px = NonZeroU32::new(physical_size.width).unwrap_or(NonZeroU32::MIN);
         let height_px = NonZeroU32::new(physical_size.height).unwrap_or(NonZeroU32::MIN);
 
-        if let Some(viewport) = self.viewports.get(&viewport_id) {
+        if let Some(viewport) = self.viewports.get_mut(&viewport_id) {
             if let Some(gl_surface) = &viewport.gl_surface {
+                viewport.surface_size = Some(physical_size.into());
                 change_gl_context(
                     &mut self.current_gl_context,
                     &mut self.not_current_gl_context,
@@ -1574,6 +1859,7 @@ fn initialize_or_update_viewport(
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
+                surface_size: None,
             })
         }
 
@@ -1685,6 +1971,7 @@ fn render_immediate_viewport(
     // ---------------------------------------------------
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+    live::nested(&clipped_primitives);
 
     let mut glutin = glutin.borrow_mut();
 
@@ -1722,6 +2009,8 @@ fn render_immediate_viewport(
             viewport.builder.title
         );
     }
+
+    fit_surface(gl_surface, Some(current_gl_context), &mut viewport.surface_size, screen_size_in_pixels, false);
 
     egui_glow::painter::clear(
         painter.borrow().gl(),

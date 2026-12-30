@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: none apart from the header.
+// RustCord changes: a new stream works its way up to its full rate, growth also with a
+// little loss, `KeyRequests`, and more retries of a lost packet, found without a search.
 //! Small Annex-B H.264 packetizer for a single Go Live video stream.
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
@@ -134,6 +135,10 @@ pub(crate) struct Rate {
     loss: Option<u8>,
     limit: Option<(u32, Instant)>,
     estimate: Option<u32>,
+    /// On the way up from a new stream's start: nothing has spoken against more yet.
+    ramping: bool,
+    /// Viewers keep losing the picture.
+    struggling: bool,
 }
 impl Rate {
     pub fn new(maximum: u32, now: Instant) -> Self {
@@ -146,7 +151,24 @@ impl Rate {
             loss: None,
             limit: None,
             estimate: None,
+            ramping: false,
+            struggling: false,
         }
+    }
+    /// For a new stream. Its first second would fill a connection that can't carry the
+    /// full rate, and every viewer's picture would stop until that queue is gone: it starts
+    /// at a good half instead, and is at the full rate some five seconds later.
+    pub fn starting(maximum: u32, now: Instant) -> Self {
+        Self {
+            target: (u64::from(maximum) * 3 / 5) as u32,
+            ramping: true,
+            ..Self::new(maximum, now)
+        }
+    }
+    /// Viewers asked for a new key frame again and again: whatever the reports say, the
+    /// pictures don't arrive whole at this rate.
+    pub fn struggle(&mut self) {
+        self.struggling = true;
     }
     pub fn observe(&mut self, loss: Option<u8>, estimate: Option<u32>) {
         if let Some(loss) = loss {
@@ -191,14 +213,29 @@ impl Rate {
                 (budget as u32).min(self.maximum)
             })
             .max(250_000.min(self.maximum));
+        // A stray lost packet is no congestion: with none allowed, a phone's connection
+        // would keep a stream at whatever one bad moment brought it down to.
+        let fine = stream && timely && !falling && loss.is_some_and(|loss| loss <= 5);
+        let struggling = std::mem::take(&mut self.struggling);
         let mut target = self.target.min(ceiling);
         // Fraction lost is /256. Reduce at >=5%, recover only below 2% for two seconds.
         if loss.is_some_and(|loss| loss >= 13) {
             target = target.saturating_mul(4) / 5;
             self.last_congestion = now;
+            self.ramping = false;
         } else if target < self.target {
             self.last_congestion = now;
-        } else if (clean || (!stream && (loss.is_some_and(|loss| loss <= 5)
+            self.ramping = false;
+        } else if struggling {
+            // (Not all the way down: people joining ask for key frames too.)
+            let floor = (u64::from(self.maximum) * 2 / 5) as u32;
+            target = ((u64::from(target) * 17 / 20) as u32).max(floor.min(target));
+            self.last_congestion = now;
+            self.ramping = false;
+        } else if self.ramping && loss.is_none_or(|loss| loss <= 5) {
+            target = target.saturating_add(target / 8).min(ceiling);
+            self.ramping = target < self.maximum;
+        } else if (fine || (!stream && (loss.is_some_and(|loss| loss <= 5)
             || (loss.is_none() && estimate.is_some()))))
             && now.duration_since(self.last_congestion) >= Duration::from_secs(2)
         {
@@ -227,9 +264,59 @@ impl Rate {
     }
 }
 
+/// When viewers' requests for a key frame are answered. One key frame is as big as many
+/// pictures: sent for every request, they fill the connection, which loses more packets,
+/// which brings more requests, and the picture stands still for as long as that goes on.
+pub(crate) struct KeyRequests {
+    asked: Option<Instant>,
+    waiting: bool,
+    /// The last few answered.
+    answered: VecDeque<Instant>,
+}
+impl KeyRequests {
+    const APART: Duration = Duration::from_secs(1);
+    /// A request this soon after a key frame was made is from before it arrived.
+    const ON_ITS_WAY: Duration = Duration::from_millis(400);
+    const TROUBLE: (usize, Duration) = (4, Duration::from_secs(10));
+
+    pub fn new() -> Self {
+        Self { asked: None, waiting: false, answered: VecDeque::new() }
+    }
+    pub fn request(&mut self, now: Instant) {
+        self.waiting |= self
+            .asked
+            .is_none_or(|asked| now.duration_since(asked) >= Self::ON_ITS_WAY);
+    }
+    /// Whether to make a key frame now.
+    pub fn due(&mut self, now: Instant) -> bool {
+        if !self.waiting || self.asked.is_some_and(|asked| now.duration_since(asked) < Self::APART) {
+            return false;
+        }
+        self.waiting = false;
+        self.asked = Some(now);
+        self.answered.push_back(now);
+        true
+    }
+    /// Whether requests come so often that the pictures must be too much for the connection.
+    /// Says so once for each time that happens.
+    pub fn trouble(&mut self, now: Instant) -> bool {
+        let (many, within) = Self::TROUBLE;
+        while self.answered.front().is_some_and(|at| now.duration_since(*at) >= within) {
+            self.answered.pop_front();
+        }
+        let trouble = self.answered.len() >= many;
+        if trouble {
+            self.answered.clear();
+        }
+        trouble
+    }
+}
+
 const HISTORY_PACKETS: usize = 2048;
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const HISTORY_AGE: Duration = Duration::from_secs(1);
+/// A repair can be lost as well. (50 ms apart, so all within the packet's time here.)
+const RETRIES: u8 = 5;
 struct Sent {
     packet: Packet,
     at: Instant,
@@ -269,6 +356,15 @@ impl History {
     }
     pub fn remember(&mut self, packet: Packet, now: Instant) {
         self.expire(now);
+        // Packets are looked up by their place, so there can't be a gap.
+        let number = |packet: &Packet| u16::from_be_bytes([packet.header[2], packet.header[3]]);
+        if self
+            .packets
+            .back()
+            .is_some_and(|last| number(&last.packet).wrapping_add(1) != number(&packet))
+        {
+            self.clear();
+        }
         let sent = Sent {
             packet,
             at: now,
@@ -285,33 +381,26 @@ impl History {
         self.bytes += bytes;
         self.packets.push_back(sent);
     }
-    /// A cache miss needs an IDR instead of resending media outside the repair window.
-    pub fn request(&mut self, sequences: &[u16], now: Instant) -> bool {
+    fn find(&mut self, sequence: u16) -> Option<&mut Sent> {
+        let first = self.packets.front()?.packet.header;
+        let place = sequence.wrapping_sub(u16::from_be_bytes([first[2], first[3]]));
+        self.packets.get_mut(usize::from(place))
+    }
+    /// What is no longer here isn't sent again, and no key frame instead of it: a viewer
+    /// that can't go on without it asks for one, others have long moved on.
+    pub fn request(&mut self, sequences: &[u16], now: Instant) {
         self.expire(now);
-        let mut missing = false;
         for &seq in sequences.iter().take(128) {
-            let Some(sent) = self
-                .packets
-                .iter()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
-                missing = true;
-                continue;
-            };
-            if sent.retries >= 2 {
-                missing = true;
-                continue;
-            }
-            if self.pending.len() < 128
-                && !self.pending.contains(&seq)
-                && sent
-                    .last_retry
-                    .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(50))
-            {
+            let wanted = self.find(seq).is_some_and(|sent| {
+                sent.retries < RETRIES
+                    && sent
+                        .last_retry
+                        .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(50))
+            });
+            if wanted && self.pending.len() < 128 && !self.pending.contains(&seq) {
                 self.pending.push_back(seq);
             }
         }
-        missing
     }
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -324,14 +413,10 @@ impl History {
         // Drain stale requests in this bounded pass, rather than charging an MTU
         // of repair budget for each one and blocking newer useful retransmissions.
         while let Some(seq) = self.pending.pop_front() {
-            let Some(sent) = self
-                .packets
-                .iter_mut()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
+            let Some(sent) = self.find(seq) else {
                 continue;
             };
-            if sent.retries >= 2 {
+            if sent.retries >= RETRIES {
                 continue;
             }
             sent.retries += 1;
@@ -505,7 +590,7 @@ mod tests {
         for (second, loss, estimate) in [
             (4, Some(0), 9_000_000),
             (3, Some(0), 8_000_000),
-            (3, Some(1), 9_000_000),
+            (3, Some(6), 9_000_000),
             (3, None, 9_000_000),
         ] {
             let start = Instant::now();
@@ -536,6 +621,97 @@ mod tests {
         assert_eq!(step(4, None, None), 3_520_000);
         assert_eq!(step(5, Some(13), None), 2_816_000);
         assert_eq!(step(6, Some(0), Some(2_000_000)), 1_600_000);
+    }
+
+    #[test]
+    fn a_new_stream_works_its_way_up_until_something_speaks_against_it() {
+        let start = Instant::now();
+        let after = |sec| start + Duration::from_secs(sec);
+        let mut rate = Rate::starting(10_000_000, start);
+        assert_eq!(rate.target, 6_000_000);
+        for sec in 1..=5 {
+            rate.tick_stream(after(sec));
+        }
+        assert_eq!(rate.target, 10_000_000);
+
+        let mut rate = Rate::starting(10_000_000, start);
+        rate.observe(Some(26), None);
+        rate.tick_stream(after(1));
+        rate.tick_stream(after(2));
+        assert_eq!(rate.target, 4_800_000);
+        // Up again with a stray packet lost, and without an estimate of the connection.
+        for sec in 3..=30 {
+            rate.observe(Some(2), None);
+            rate.tick_stream(after(sec));
+        }
+        assert_eq!(rate.target, 10_000_000);
+    }
+
+    #[test]
+    fn viewers_losing_the_picture_lower_the_rate_to_a_floor() {
+        let start = Instant::now();
+        let mut rate = Rate::new(10_000_000, start);
+        for sec in 1..=20 {
+            rate.struggle();
+            rate.observe(Some(0), None);
+            rate.tick_stream(start + Duration::from_secs(sec));
+            if sec == 1 {
+                assert_eq!(rate.target, 8_500_000);
+            }
+        }
+        assert_eq!(rate.target, 4_000_000);
+    }
+
+    #[test]
+    fn many_requests_make_few_key_frames_and_none_is_forgotten() {
+        let start = Instant::now();
+        let mut requests = KeyRequests::new();
+        assert!(!requests.due(start));
+        let (mut made, mut trouble) = (Vec::new(), 0);
+        for ms in (0..10_000).step_by(20) {
+            let now = start + Duration::from_millis(ms);
+            // One viewer asks all the time for five seconds, another once later.
+            if ms < 5000 || ms == 5300 {
+                requests.request(now);
+            }
+            if requests.due(now) {
+                made.push(ms);
+            }
+            trouble += u32::from(requests.trouble(now));
+        }
+        assert_eq!(made, [0, 1000, 2000, 3000, 4000, 5000]);
+        assert_eq!(trouble, 1);
+        // Too soon after a key frame to be about anything later.
+        let mut requests = KeyRequests::new();
+        requests.request(start);
+        assert!(requests.due(start));
+        requests.request(start + Duration::from_millis(300));
+        assert!(!requests.due(start + Duration::from_secs(3)));
+        requests.request(start + Duration::from_millis(3500));
+        assert!(requests.due(start + Duration::from_millis(3500)));
+    }
+
+    #[test]
+    fn lost_packets_are_sent_again_a_few_times() {
+        let start = Instant::now();
+        let mut history = History::default();
+        for number in 0..10u16 {
+            let mut header = [0; RTP_HEADER];
+            header[2..4].copy_from_slice(&number.wrapping_add(65_530).to_be_bytes());
+            history.remember(Packet { header, payload: vec![number as u8] }, start);
+        }
+        let mut sequence = 0;
+        // (Across the counter's end; one that was never sent is nobody's.)
+        history.request(&[65_531, 2, 900], start);
+        let sent: Vec<_> = std::iter::from_fn(|| history.repair(9, &mut sequence, start)).map(|p| p.payload[2]).collect();
+        assert_eq!(sent, [1, 8]);
+        let mut again = 0;
+        for ms in (10..900).step_by(10) {
+            let now = start + Duration::from_millis(ms);
+            history.request(&[2], now);
+            again += usize::from(history.repair(9, &mut sequence, now).is_some());
+        }
+        assert_eq!(again, usize::from(RETRIES) - 1);
     }
 
     use super::*;

@@ -84,6 +84,11 @@ impl Encryptor {
 		self.truncated_nonce = 0;
 	}
 
+	/// RustCord: whether there is a key to send with.
+	pub fn has_key(&self) -> bool {
+		self.ratchet.is_some()
+	}
+
 	// TODO use results to propogate errors up and return properly
 	pub fn encrypt(
 		&mut self,

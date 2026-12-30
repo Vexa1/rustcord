@@ -373,6 +373,8 @@ pub struct RustCord {
     pub audio: crate::audio::AudioPlayer,
     /// The inline video that is playing (one at a time), and its channel.
     pub video_player: Option<crate::video_player::VideoPlayer>,
+    /// The video the pointer rests on, since when, and its player once that is made ready.
+    pub video_ahead: Option<(String, Instant, Option<crate::video_player::VideoPlayer>)>,
     pub video_channel: Option<Id>,
     /// A provider's player (YouTube, Spotify…) open over an embed.
     pub embed_view: Option<crate::embed_view::EmbedView>,
@@ -416,6 +418,8 @@ pub struct RustCord {
     pub manage_accounts: Option<crate::ui::switch_accounts::ManageAccounts>,
     /// Quick switcher ("Find or start a conversation").
     pub switcher: Option<crate::ui::switcher::Switcher>,
+    /// Search Everywhere, while it's open.
+    pub universal: Option<crate::ui::universal::Universal>,
     /// Channels opened lately, newest first (the quick switcher's "Previous
     /// Channels").
     pub channel_history: Vec<Id>,
@@ -657,6 +661,7 @@ pub struct RustCord {
     /// Incoming calls you dismissed here (their popup stays away).
     pub dismissed_calls: std::collections::HashSet<Id>,
     pub call_popout: Option<Box<crate::ui::call_popout::CallPopout>>,
+    pub(crate) full_window: crate::ui::call_popout::FullWindow,
     /// Voice & Video preferences, device list, mic test and call view menus.
     pub voice_ui: crate::voice_call::VoiceUi,
     /// The soundboard picker, the servers' sounds and sounds waiting to play.
@@ -1044,6 +1049,7 @@ impl RustCord {
             pending_dm_call: None,
             audio: crate::audio::AudioPlayer::with_volume(crate::audio::MediaVolume { level: prefs.media_volume, muted: prefs.media_muted }),
             video_player: None,
+            video_ahead: None,
             video_channel: None,
             embed_view: None,
             pending_place: None,
@@ -1067,6 +1073,7 @@ impl RustCord {
             adding_account: false,
             manage_accounts: None,
             switcher: None,
+            universal: None,
             login_view: None,
             captcha: None,
             login_opened_at: None,
@@ -1186,6 +1193,7 @@ impl RustCord {
             call_check: None,
             dismissed_calls: Default::default(),
             call_popout: None,
+            full_window: Default::default(),
             voice_ui: crate::voice_call::VoiceUi::load(),
             soundboard: Default::default(),
             rpc_activities: Default::default(),
@@ -1848,6 +1856,7 @@ impl RustCord {
         self.account_menu = None;
         self.manage_accounts = None;
         self.switcher = None;
+        self.universal = None;
         self.friend_menu = None;
         self.dm_menu = None;
         self.group_invite = None;
@@ -2106,6 +2115,11 @@ impl RustCord {
                 self.backend.send(Command::Logout { done: None });
                 self.login_ended("http: Discord refused the session's login");
             }
+            Event::WarmMessages { channel, list } => {
+                if self.store.channels.contains_key(&channel) {
+                    self.store.warm_messages(channel, list);
+                }
+            }
             Event::CachedMessages { channel, list } => {
                 let mut applied = false;
                 if let Some(list) = list {
@@ -2173,6 +2187,12 @@ impl RustCord {
                     cm.error = Some(e.clone());
                     // The chat shows it with Retry at the top, as Discord's
                     // does; newer messages and jumps load out of sight of it.
+                    if let Some((c, msg, _)) = self.pending_jump.filter(|(c, _, _)| *c == channel) {
+                        // (To the copy from disk, if it's in there.)
+                        if self.store.messages.get(&c).is_some_and(|cm| cm.list.iter().any(|m| m.id == msg)) {
+                            self.jump_to_message(c, msg, 1);
+                        }
+                    }
                     if matches!(page, Page::After(_) | Page::Around(_)) {
                         self.toast(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &e)]), true);
                     }
@@ -2311,6 +2331,7 @@ impl RustCord {
                     self.ask_listed_scans(&listed);
                 }
             }
+            Event::SearchedPlace { run, place, offset, result } => self.universal_found(run, place, offset, result),
             Event::Info(text) => self.toast(text, false),
             Event::GroupLeft(channel) => self.remove_channel_and_navigate(channel, None),
             Event::Apps(apps) => {
@@ -2549,6 +2570,12 @@ impl RustCord {
                     }
                 }
             }
+            Event::ChannelFound { channel, msg } => {
+                self.store.upsert_channel(&channel);
+                if let Some(id) = Id::from_value(&channel["id"]).filter(|id| self.store.channels.contains_key(id)) {
+                    self.jump_to(id, msg);
+                }
+            }
             Event::TextPreview { url, result } => self.text_preview_finished(url, result),
             Event::SpotifyPage { src, result } => self.spotify_page_finished(src, result),
             // (A theme switched away from while it loaded is dropped.)
@@ -2629,6 +2656,7 @@ impl RustCord {
                     crate::diagnostics::ms_since_start()
                 );
                 self.restore_ready_nav(true);
+                self.warm_recent();
             }
         }
     }
@@ -2707,6 +2735,7 @@ impl RustCord {
                 if let (false, Some(account)) = (self.demo, self.account) {
                     crate::cache::save_ready(account, d);
                 }
+                self.warm_recent();
                 self.trim_once_settled(300);
                 self.trim_once_settled(1500);
             }
@@ -3199,6 +3228,19 @@ impl RustCord {
         if guild == Some(FAVORITES) {
             self.prune_favorite_threads();
         }
+        let channel = self.landing_channel(guild);
+        if guild.is_none() && channel.is_none() {
+            // Home opens on the Friends page, like Discord.
+            self.select_channel(None);
+            self.friends_open = true;
+            return;
+        }
+        self.select_channel(channel);
+    }
+
+    /// The channel a server (or Home, or Favourites) opens on: the last one
+    /// you had open there, or a server's first.
+    pub fn landing_channel(&self, guild: Option<Id>) -> Option<Id> {
         // (One you can see, and not a kind the channel list leaves out, e.g.
         // the server hub; and still in this server.)
         let remembered = self
@@ -3206,14 +3248,7 @@ impl RustCord {
             .get(&guild)
             .copied()
             .filter(|c| self.store.can_open_unasked(*c) && self.store.channels.get(c).is_some_and(|ch| guild == Some(FAVORITES) || ch.guild_id == guild));
-        if guild.is_none() && remembered.is_none() {
-            // Home opens on the Friends page, like Discord.
-            self.select_channel(None);
-            self.friends_open = true;
-            return;
-        }
-        let channel = remembered.or_else(|| self.store.first_text_channel(guild));
-        self.select_channel(channel);
+        remembered.or_else(|| guild.and_then(|_| self.store.first_text_channel(guild)))
     }
 
     fn restore_ready_nav(&mut self, cached: bool) {
@@ -4370,6 +4405,7 @@ impl RustCord {
             return;
         }
         let Some(guild) = self.store.channels.get(&channel).and_then(|c| c.guild_id) else { return };
+        self.store.stand_in_member_list(channel);
         let windows = *self.member_windows.entry(channel).or_insert(1);
         self.backend.send(Command::SubscribeMembers { guild, channel, windows });
     }
@@ -4486,9 +4522,13 @@ impl RustCord {
     /// it (`attempt` 1 once that's been asked for), which replaces the list
     /// when it's far back (see `ChannelMessages::newer`).
     pub fn jump_to_message(&mut self, channel: Id, msg: Id, attempt: u8) {
-        let Some(cm) = self.store.messages.get(&channel) else { return };
-        if cm.list.iter().any(|m| m.id == msg) {
+        let cm = self.store.messages.entry(channel).or_default();
+        // The copy from disk is about to be replaced, and the message may not be in
+        // what comes: not shown there first.
+        let passing = cm.from_cache && attempt == 0;
+        if !passing && cm.list.iter().any(|m| m.id == msg) {
             self.pending_jump = None;
+            self.ctx.data_mut(|d| d.remove::<f64>(egui::Id::new(("sent_to_bottom", channel.0))));
             self.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("jump_to", channel.0)), (msg, 0.0f64, false)));
             self.ctx.request_repaint();
             return;
@@ -6182,6 +6222,10 @@ impl RustCord {
         if self.video_player.is_some() && self.video_channel != self.current_channel {
             self.video_player = None;
         }
+        // (Not clicked after all: what was made ready goes again.)
+        if self.video_ahead.as_ref().is_some_and(|(_, since, _)| since.elapsed() > Duration::from_secs(20)) {
+            self.video_ahead = None;
+        }
         if let Some(p) = &mut self.video_player {
             p.pump(ctx, &mut self.audio);
         }
@@ -6309,6 +6353,7 @@ impl eframe::App for RustCord {
         dev_input(ctx, raw);
         crate::ui::scroll::note_input(ctx, raw);
         self.autoscroll.filter(ctx, raw, !crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON));
+        crate::ui::scroll::quicken(ctx, raw);
     }
 
     /// What shows where nothing is drawn: the system's backdrop when the
@@ -6328,6 +6373,8 @@ impl eframe::App for RustCord {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_nav();
         self.save_window_place();
+        // (Its end gives a Mac its sound output back.)
+        self.go_live = None;
         self.close_call_popout();
         if self.zoom_unsaved.take().is_some() {
             self.save_prefs();
@@ -6479,6 +6526,12 @@ impl eframe::App for RustCord {
         self.update_tray();
         self.follow_device_theme();
         self.auto_ack(ctx);
+        // (At the bottom nothing you're looking at moves when the oldest messages go.)
+        for ch in [self.current_channel, self.split_thread()].into_iter().flatten() {
+            if ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("chat_at_bottom", ch.0)))) == Some(true) && !self.scroll_marks.borrow().contains_key(&ch) {
+                self.store.compact_shown(ch);
+            }
+        }
         if self.screen == Screen::Main {
             self.track_navigation();
         }
@@ -6638,6 +6691,7 @@ impl eframe::App for RustCord {
             let in_call = self.voice.is_some() || self.go_live.is_some() || !self.watching.is_empty();
             let busy = self.audio.is_playing() || self.gif_picker.is_some() || self.emoji_picker.is_some();
             crate::diagnostics::idle::note(input, foreground, busy, in_call);
+            voice::set_in_front(foreground);
         }
         self.decompress_closed(ctx);
         self.scans_frame(ctx);

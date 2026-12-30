@@ -5,6 +5,7 @@ use crate::app::{RustCord, Screen};
 use crate::style::{icon, icon_font};
 use discord::model::Id;
 use eframe::egui::{self, vec2, Align2, Color32, Context, Rect, Ui, ViewportId};
+use std::time::{Duration, Instant};
 
 fn viewport() -> ViewportId {
     ViewportId::from_hash_of("call_popout")
@@ -96,6 +97,66 @@ impl Popups {
     }
 }
 
+/// The window's full screen, as the call's picture uses it.
+#[derive(Default)]
+pub(crate) struct FullWindow {
+    /// When the call last asked for a change, until that is seen to be done.
+    asked: Option<Instant>,
+    /// It has been asked for a second time.
+    again: bool,
+    /// Whether the window was in full screen before the call wanted it.
+    before: bool,
+    /// The call wants it.
+    wanted: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Follow {
+    Fine,
+    /// Look again after this long.
+    Wait(Duration),
+    /// The change was lost: ask for it once more.
+    Again(bool),
+    /// The window isn't in full screen (any more): the call's picture has to go back too.
+    Left,
+}
+
+impl FullWindow {
+    /// macOS takes this long to go there and back, and does what was asked meanwhile after
+    /// that: until then the window says little about what is wanted.
+    const TRANSITION: Duration = Duration::from_millis(2500);
+
+    /// What the window is told, as the call's picture is to fill it (or no longer).
+    fn ask(&mut self, on: bool, window: bool, now: Instant) -> bool {
+        if on && !self.wanted && self.asked.is_none() {
+            self.before = window;
+        }
+        (self.asked, self.again, self.wanted) = (Some(now), false, on);
+        on || self.before
+    }
+
+    fn follow(&mut self, window: bool, now: Instant) -> Follow {
+        let Some(asked) = self.asked else {
+            if self.wanted && !window {
+                self.wanted = false;
+                return Follow::Left;
+            }
+            return Follow::Fine;
+        };
+        if let Some(rest) = Self::TRANSITION.checked_sub(now.duration_since(asked)).filter(|rest| !rest.is_zero()) {
+            return Follow::Wait(rest);
+        }
+        // Clicked while macOS was still on its way back, the way there can fail for good.
+        let told = self.wanted || self.before;
+        if window != told && !std::mem::replace(&mut self.again, true) {
+            self.asked = Some(now);
+            return Follow::Again(told);
+        }
+        self.asked = None;
+        self.follow(window, now)
+    }
+}
+
 impl RustCord {
     /// The chat beneath a menu, independent of navigation in the other window.
     pub(crate) fn viewport_channel(&self) -> Option<Id> {
@@ -106,10 +167,35 @@ impl RustCord {
         }
     }
 
-    pub(crate) fn set_call_fullscreen(&self, on: bool) {
+    pub(crate) fn set_call_fullscreen(&mut self, on: bool) {
         // A stream can end in the root's event pump, outside the call pass.
         let target = if self.call_popout.is_some() { viewport() } else { self.ctx.viewport_id() };
-        self.ctx.send_viewport_cmd_to(target, egui::ViewportCommand::Fullscreen(on));
+        let now = self.ctx.input_for(target, |i| i.viewport().fullscreen == Some(true));
+        let window = self.full_window.ask(on, now, Instant::now());
+        self.ctx.send_viewport_cmd_to(target, egui::ViewportCommand::Fullscreen(window));
+    }
+
+    /// Whether a camera or a stream of the call fills the window.
+    fn call_fills_window(&self) -> bool {
+        self.camera.fullscreen || self.watching.iter().any(|w| w.fullscreen)
+    }
+
+    /// The window can leave full screen without the app (its green button, the menu, a
+    /// swipe): the call's picture then stops filling it too, instead of covering a window
+    /// that has its frame back, with every later click on Full Screen the wrong way round.
+    pub(crate) fn follow_window_fullscreen(&mut self, ctx: &Context) {
+        let window = ctx.input(|i| i.viewport().fullscreen == Some(true));
+        match self.full_window.follow(window, Instant::now()) {
+            Follow::Fine => {}
+            Follow::Wait(rest) => ctx.request_repaint_after(rest),
+            Follow::Again(on) => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on)),
+            Follow::Left => {
+                self.camera.fullscreen = false;
+                for watch in &mut self.watching {
+                    watch.fullscreen = false;
+                }
+            }
+        }
     }
 
     pub(crate) fn open_call_popout(&mut self, channel: Id) {
@@ -179,7 +265,8 @@ impl RustCord {
                 window.popups.swap(self);
                 self.compose.paste_key = paste && ctx.input(|i| i.focused);
                 self.compose.composer_rect = None;
-                if !self.camera.fullscreen && !self.watching.iter().any(|w| w.fullscreen) {
+                self.follow_window_fullscreen(ctx);
+                if !self.call_fills_window() {
                     egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.call_view_ui(ui, channel));
                 }
                 self.watching_fullscreen_ui(ctx);
@@ -237,6 +324,48 @@ fn placement(info: &egui::ViewportInfo) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_screen_follows_the_window_and_puts_it_back() {
+        let start = Instant::now();
+        let at = |s: f32| start + Duration::from_secs_f32(s);
+        let mut full = FullWindow::default();
+        assert_eq!(full.follow(false, start), Follow::Fine);
+        assert!(full.ask(true, false, at(1.0)));
+        // Clicked again and again while macOS is still on its way there and back.
+        assert!(!full.ask(false, true, at(1.2)));
+        assert!(full.ask(true, true, at(1.4)));
+        assert!(matches!(full.follow(false, at(3.0)), Follow::Wait(_)));
+        assert_eq!(full.follow(true, at(5.0)), Follow::Fine);
+        // The green button.
+        assert_eq!([full.follow(false, at(9.0)), full.follow(false, at(9.1))], [Follow::Left, Follow::Fine]);
+        // In a window that was in full screen already, it stays there.
+        assert!(full.ask(true, true, at(20.0)));
+        assert_eq!(full.follow(true, at(25.0)), Follow::Fine);
+        assert!(full.ask(false, true, at(30.0)));
+        assert_eq!(full.follow(true, at(35.0)), Follow::Fine);
+    }
+
+    #[test]
+    fn a_lost_full_screen_is_asked_for_once_more_and_then_given_up() {
+        let start = Instant::now();
+        let at = |s: f32| start + Duration::from_secs_f32(s);
+        for works in [true, false] {
+            let mut full = FullWindow::default();
+            full.ask(true, false, start);
+            assert_eq!(full.follow(false, at(3.0)), Follow::Again(true));
+            assert!(matches!(full.follow(false, at(3.1)), Follow::Wait(_)));
+            assert_eq!(full.follow(works, at(6.0)), if works { Follow::Fine } else { Follow::Left });
+            assert_eq!(full.follow(works, at(6.1)), Follow::Fine);
+        }
+        // The way back the same, but the window is the person's own afterwards.
+        let mut full = FullWindow::default();
+        full.ask(true, false, start);
+        full.ask(false, true, at(0.4));
+        assert_eq!(full.follow(true, at(3.0)), Follow::Again(false));
+        assert_eq!(full.follow(false, at(6.0)), Follow::Fine);
+        assert_eq!(full.follow(true, at(9.0)), Follow::Fine);
+    }
 
     #[test]
     fn remembers_the_frame_origin_and_client_size_on_a_left_display() {

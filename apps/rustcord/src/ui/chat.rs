@@ -112,10 +112,19 @@ pub enum UiAction {
     /// Play / pause the inline video at this URL (starting it if needed).
     VideoToggle(String),
     VideoSeek(String, f32),
+    /// The pointer is on a video that isn't playing.
+    VideoAhead(String),
+    /// So many pictures on (or back), paused.
+    VideoStep(i32),
+    /// The seek bar is being dragged over this part (0 to 1) of the video.
+    #[cfg(target_os = "macos")]
+    VideoScrub(f32),
     VideoMute,
     /// The video's volume slider moved (`done`: let go, so it's saved).
     VideoVolume { volume: f32, done: bool },
     VideoFullscreen,
+    /// The player's settings menu (speed, saving...), its bottom right at `pos`.
+    VideoMenu(Pos2),
     /// Open the provider's player (YouTube, Spotify…) over an embed.
     PlayEmbed { key: crate::embed_view::Key, channel: Id, src: String, bg: Color32 },
     /// The ✕ beside an embed: remove all embeds from the message.
@@ -984,6 +993,43 @@ fn reactors_tag(msg: Id, emoji: &ReactionEmoji, count: u32, burst: bool) -> Stri
 
 fn local_day(ts: &str) -> Option<chrono::NaiveDate> {
     chrono::DateTime::parse_from_rfc3339(ts).ok().and_then(|d| crate::dates::local_date(d.timestamp()))
+}
+
+/// The local day of one message after the other, without taking each one's time apart: the
+/// next is nearly always on the same day, and a chat asks for all of them every frame.
+#[derive(Default)]
+struct Days {
+    day: Option<chrono::NaiveDate>,
+    /// The first moment and the one after the last of `day`, as Discord writes them.
+    span: Option<(String, String)>,
+}
+
+impl Days {
+    /// Only times written like this compare as text.
+    const UTC: &str = "+00:00";
+
+    fn of(&mut self, ts: &str) -> Option<chrono::NaiveDate> {
+        if ts.ends_with(Self::UTC) && self.span.as_ref().is_some_and(|(from, to)| *from.as_str() <= *ts && *ts < *to.as_str()) {
+            return self.day;
+        }
+        self.day = local_day(ts);
+        self.span = self.day.and_then(|day| {
+            let at = chrono::DateTime::parse_from_rfc3339(ts).ok()?.timestamp();
+            // (Searched for: a day has 23 or 25 hours when the clocks change.)
+            let (mut low, mut high) = (at - 86_400, at + 86_400);
+            for (edge, first) in [(&mut low, true), (&mut high, false)] {
+                let (mut inside, mut outside) = (at, *edge);
+                while (inside - outside).abs() > 1 {
+                    let middle = (inside + outside).div_euclid(2);
+                    if crate::dates::local_date(middle) == Some(day) { inside = middle } else { outside = middle }
+                }
+                *edge = if first { inside } else { outside };
+            }
+            let write = |unix: i64| chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string());
+            Some((write(low)?, write(high)?))
+        });
+        self.day
+    }
 }
 
 /// What an image attachment shows at most `max_w` wide, and at what size:
@@ -2484,12 +2530,39 @@ impl RustCord {
                         v.stop();
                     }
                     self.video_channel = self.current_channel;
-                    self.video_player = Some(crate::video_player::VideoPlayer::start(&self.ctx, url, self.prefs.media_muted, self.prefs.media_volume));
+                    let (muted, volume) = (self.prefs.media_muted, self.prefs.media_volume);
+                    self.video_player = Some(match self.video_ahead.take() {
+                        Some((ahead, _, Some(mut p))) if ahead == url && p.state().error.is_none() => {
+                            p.begin(muted, volume);
+                            p
+                        }
+                        _ => crate::video_player::VideoPlayer::start(&self.ctx, url, muted, volume),
+                    });
                 }
             },
+            UiAction::VideoAhead(url) => match &mut self.video_ahead {
+                // (Resting on it, not passing over it.)
+                Some((ahead, since, player)) if *ahead == url => {
+                    if player.is_none() && since.elapsed() >= super::embeds::VIDEO_REST {
+                        *player = Some(crate::video_player::VideoPlayer::ready(&self.ctx, url));
+                    }
+                }
+                _ => self.video_ahead = Some((url, std::time::Instant::now(), None)),
+            },
+            UiAction::VideoStep(pictures) => {
+                if let Some(p) = &mut self.video_player {
+                    p.step(pictures);
+                }
+            }
             UiAction::VideoSeek(url, f) => {
                 if let Some(p) = self.video_player.as_mut().filter(|p| p.url == url) {
                     p.seek(f);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::VideoScrub(f) => {
+                if let Some(p) = &mut self.video_player {
+                    p.scrub(f);
                 }
             }
             UiAction::VideoMute => {
@@ -2514,6 +2587,7 @@ impl RustCord {
                     self.save_prefs();
                 }
             }
+            UiAction::VideoMenu(at) => self.toggle_video_menu(at),
             UiAction::VideoFullscreen => {
                 if let Some(p) = &mut self.video_player {
                     p.fullscreen = !p.fullscreen;
@@ -2586,12 +2660,7 @@ impl RustCord {
             UiAction::OpenPicker { channel, msg, pos } => self.open_emoji_picker(PickerTarget::React { channel, msg }, pos),
             UiAction::MemberMenu { guild, user, pos } => self.open_member_menu(guild, *user, pos),
             UiAction::OpenProfile { user, guild, pos } => {
-                // Clicking the same person again closes it, like Discord.
-                if self.profile.as_ref().is_some_and(|p| p.user.id == user.id) {
-                    self.profile = None;
-                } else {
-                    self.open_profile(*user, guild, pos);
-                }
+                self.click_profile(*user, guild, pos);
             }
             UiAction::OpenFullProfile { user, tab } => self.open_full_profile_on(*user, None, tab),
             UiAction::View(v) => self.viewer = Some(v.into()),
@@ -3250,7 +3319,9 @@ impl RustCord {
                 if cached_w != width {
                     heights.clear();
                 }
-                let near = viewport.expand2(vec2(0.0, 600.0));
+                // (Close by, as rows laid out unseen cost as much as seen ones on
+                // every frame of a scroll.)
+                let near = viewport.expand2(vec2(0.0, 200.0));
                 // While the view moves, pictures one more view past that in its
                 // direction start decoding (in the background, no layout), so
                 // they're ready when they arrive; their files were already
@@ -3261,8 +3332,8 @@ impl RustCord {
                 let picture_w_id = egui::Id::new(("message_picture_w", ch.0));
                 let picture_w = ui.data(|d| d.get_temp::<f32>(picture_w_id));
                 let ahead = match (last_top, picture_w) {
-                    (Some(was), Some(_)) if viewport.top() > was + 0.5 => Some(near.bottom()..near.bottom() + viewport.height()),
-                    (Some(was), Some(_)) if viewport.top() < was - 0.5 => Some(near.top() - viewport.height()..near.top()),
+                    (Some(was), Some(_)) if viewport.top() > was + 0.5 => Some(near.bottom()..near.bottom() + viewport.height() + 400.0),
+                    (Some(was), Some(_)) if viewport.top() < was - 0.5 => Some(near.top() - viewport.height() - 400.0..near.top()),
                     _ => None,
                 };
                 ui.add_space(8.0);
@@ -3339,6 +3410,7 @@ impl RustCord {
                 // The previous row's day, so each row's time is parsed and
                 // moved to local time once a frame, not twice.
                 let mut prev_day: Option<Option<chrono::NaiveDate>> = None;
+                let mut days = Days::default();
                 // Rows start on whole points from the top of the list and take whole
                 // points, so a row lays out the same at every scroll position and the
                 // list's height never depends on where it is scrolled to. Pinned to the
@@ -3360,7 +3432,7 @@ impl RustCord {
                         continue;
                     }
                     let toolbar = post && m.id == ch && gone_look.is_none();
-                    let day = local_day(&m.timestamp);
+                    let day = days.of(&m.timestamp);
                     let mut new_day = prev_day != Some(day);
                     let mut unread_here = marker == Some(m.id);
                     // A run from someone you blocked or ignored: one row, the
@@ -3449,7 +3521,8 @@ impl RustCord {
                     if jump_here && jump.is_some_and(|(_, _, done)| !done) {
                         let h = heights.get(&m.id).copied().unwrap_or(60.0);
                         ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), origin + y), vec2(1.0, h)), Some(Align::Center));
-                        jumped = true;
+                        // (Its height isn't known until it is laid out below: then once more.)
+                        jumped = heights.contains_key(&m.id);
                     }
                     if let Some(&h) = heights.get(&m.id).filter(|_| !editing_this && !jump_here) {
                         if y + h < near.top() || y > near.bottom() {
@@ -3554,6 +3627,10 @@ impl RustCord {
                 }
                 // Discord keeps ~30 px between the last message and the box.
                 ui.add_space(23.0);
+                // (Those of messages let go since.)
+                if heights.len() > 2 * cm.list.len() + 200 {
+                    heights.retain(|id, _| cm.list.binary_search_by_key(id, |m| m.id).is_ok());
+                }
                 ui.data_mut(|d| d.insert_temp(heights_id, (width, std::sync::Arc::new(heights))));
                 let at_bottom = viewport.bottom() >= ui.cursor().top() - origin - 2.0;
                 // For auto_ack: scrolled up, the channel isn't read yet (as in Discord).
@@ -3625,7 +3702,8 @@ impl RustCord {
                         }
                     }
                 }
-                if shift.abs() > 0.5 && !at_bottom && jump.is_none() && restoring.is_none() {
+                // (Once a jump is there, its message stays put as well.)
+                if shift.abs() > 0.5 && !at_bottom && jump.is_none_or(|j| j.2) && restoring.is_none() {
                     keep_place = shift;
                 }
                 if let Some(a) = new_anchor {
@@ -4967,8 +5045,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(resp.rect) });
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5182,8 +5259,7 @@ impl RustCord {
                         let name = super::role_style::label(ui, label, Some(false), gradient, gradient.is_some() && message_hovered(ui, m.id))
                             .on_hover_cursor(CursorIcon::PointingHand);
                         if name.clicked() {
-                            let at = name.interact_pointer_pos().unwrap_or(name.rect.right_top());
-                            actions.push(UiAction::OpenProfile { user: Box::new(r.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(r.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(name.rect) });
                         }
                         if let Some((tag, badge)) = r.author.server_tag() {
                             if let (Some(pos), Some(guild)) = (self.tag_chip(ui, &tag, badge), r.author.server_tag_guild()) {
@@ -5261,8 +5337,7 @@ impl RustCord {
                             let label = Label::new(RichText::new(&shown).font(crate::style::medium(14.0)).color(name_color.gamma_multiply(0.64))).selectable(false).sense(Sense::click());
                             let r = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
                             if r.clicked() {
-                                let at = r.interact_pointer_pos().unwrap_or(r.rect.right_top());
-                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: at + vec2(12.0, -40.0) });
+                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: super::profile::beside(r.rect) });
                             }
                         }
                         Ok(_) => {
@@ -5307,8 +5382,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(resp.rect) });
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5738,8 +5812,7 @@ impl RustCord {
                                 ui.painter().hline(name.rect.x_range(), y, Stroke::new(1.0_f32, self.name_color(m)));
                             }
                             if name.clicked() && m.kind != 24 {
-                                let at = name.interact_pointer_pos().unwrap_or(name.rect.left_bottom());
-                                actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                                actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: super::profile::beside(name.rect) });
                             }
                             ui.label(RichText::new(rest).size(text_px()).color(t.text_muted));
                         }
@@ -6606,7 +6679,7 @@ impl RustCord {
                         let user = m.mentions.iter().find(|u| u.id == *user_id).or_else(|| self.store.users.get(user_id));
                         // Discord opens the profile beside the mention itself.
                         if let (true, Some(user)) = (chip.clicked(), user) {
-                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: chip.rect.right_top() + vec2(8.0, 0.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: super::profile::beside(chip.rect) });
                         }
                     }
                     Inline::ChannelLink { guild, channel, message, url } => match self.link_pieces(m, *guild, *channel, *message) {
@@ -8227,8 +8300,7 @@ impl RustCord {
                     }
                     if r.clicked() {
                         if let Some(u) = &other {
-                            let at = r.interact_pointer_pos().unwrap_or(r.rect.left_bottom());
-                            actions.push(UiAction::OpenProfile { user: Box::new(u.clone()), guild: None, pos: at + vec2(12.0, -40.0) });
+                            actions.push(UiAction::OpenProfile { user: Box::new(u.clone()), guild: None, pos: super::profile::beside(r.rect) });
                         }
                     }
                     match (mine, note.is_empty()) {
@@ -8554,6 +8626,18 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_of_messages_gets_the_days_each_would_alone() {
+        let mut days = super::Days::default();
+        // Every 11 minutes over a year, with the clock changes in it, then back again.
+        let times: Vec<String> = (0..48_000).map(|i| chrono::DateTime::from_timestamp(1_790_000_000 + i * 660, 123_000_000).unwrap().format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()).collect();
+        for ts in times.iter().chain(times.iter().rev().step_by(500)) {
+            assert_eq!(days.of(ts), super::local_day(ts), "{ts}");
+        }
+        assert_eq!(days.of("nonsense"), None);
+        assert_eq!(days.of("2026-10-01T23:30:00-05:00"), super::local_day("2026-10-01T23:30:00-05:00"));
+    }
 
     #[test]
     fn compact_rows_keep_their_text_inside_a_narrow_panel() {

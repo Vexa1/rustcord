@@ -493,7 +493,7 @@ impl RustCord {
             .mention_pool(ch)
             .into_iter()
             .map(|(u, nick)| {
-                let others = [u.global_name.clone(), nick].into_iter().flatten().filter(|n| !n.is_empty()).collect();
+                let others = [u.global_name.clone(), nick.map(str::to_string)].into_iter().flatten().filter(|n| !n.is_empty()).collect();
                 (u.id, u.username.clone(), others)
             })
             .collect();
@@ -1265,10 +1265,10 @@ impl RustCord {
                     .mention_pool(ch)
                     .into_iter()
                     .filter_map(|(u, nick)| {
-                        let names = [u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.as_deref().unwrap_or("")];
+                        let names = [u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.unwrap_or("")];
                         let r = names.iter().filter(|n| !n.is_empty()).filter_map(|n| rank(n, &q)).min()?;
-                        let shown = nick.as_deref().filter(|n| !n.is_empty()).map_or_else(|| crate::streamer::name(&u).into_owned(), str::to_string);
-                        Some((r, Row::Member { id: u.id, tag: crate::streamer::tag(&u, crate::streamer::Identifiable::Auto), avatar: u.avatar_url(64), name: shown }))
+                        let shown = nick.filter(|n| !n.is_empty()).map_or_else(|| crate::streamer::name(u).into_owned(), str::to_string);
+                        Some((r, Row::Member { id: u.id, tag: crate::streamer::tag(u, crate::streamer::Identifiable::Auto), avatar: u.avatar_url(64), name: shown }))
                     })
                     .collect();
                 members.sort_by_key(|(r, _)| *r);
@@ -1305,10 +1305,10 @@ impl RustCord {
                 .mention_pool(ch)
                 .into_iter()
                 .filter_map(|(u, nick)| {
-                    let names = [u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.as_deref().unwrap_or("")];
+                    let names = [u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.unwrap_or("")];
                     let r = names.iter().filter(|n| !n.is_empty()).filter_map(|n| rank(n, &q)).min()?;
-                    let shown = nick.as_deref().filter(|n| !n.is_empty()).map_or_else(|| crate::streamer::name(&u).into_owned(), str::to_string);
-                    Some((r, Row::Member { id: u.id, tag: crate::streamer::tag(&u, crate::streamer::Identifiable::Auto), avatar: u.avatar_url(64), name: shown }))
+                    let shown = nick.filter(|n| !n.is_empty()).map_or_else(|| crate::streamer::name(u).into_owned(), str::to_string);
+                    Some((r, Row::Member { id: u.id, tag: crate::streamer::tag(u, crate::streamer::Identifiable::Auto), avatar: u.avatar_url(64), name: shown }))
                 })
                 .collect();
             members.sort_by_key(|(r, _)| *r);

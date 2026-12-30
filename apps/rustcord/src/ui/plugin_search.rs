@@ -288,6 +288,11 @@ fn snippet(text: &str, words: &[String]) -> String {
     format!("…{}", &text[from..])
 }
 
+/// Whether the plugin page has it (what is part of RustCord isn't a plugin to anyone).
+pub fn listed(e: &Entry) -> bool {
+    !rencord::is_built_in(e.meta.id)
+}
+
 /// The plugin page: what's typed, the filter, the suggestions, and what's open.
 #[derive(Default)]
 pub struct PluginSearch {
@@ -322,7 +327,7 @@ impl PluginSearch {
     /// searching.
     pub fn results(&self, entries: &[Entry]) -> Vec<Hit> {
         let words = words(&self.query);
-        let mut hits: Vec<Hit> = entries.iter().enumerate().filter(|(_, e)| self.filter.keeps(e)).filter_map(|(i, e)| rank(i, &Fields::of(e), &words)).collect();
+        let mut hits: Vec<Hit> = entries.iter().enumerate().filter(|(_, e)| listed(e) && self.filter.keeps(e)).filter_map(|(i, e)| rank(i, &Fields::of(e), &words)).collect();
         hits.sort_by_cached_key(|h| (h.score, entries[h.index].meta.name.to_lowercase()));
         hits
     }
@@ -347,7 +352,7 @@ impl PluginSearch {
         self.search_box(ui, t, field);
 
         let filter = Rect::from_min_max(pos2(field.right() + 8.0, row.top()), row.max);
-        let count = |f: Filter| entries.iter().filter(|e| f.keeps(e)).count();
+        let count = |f: Filter| entries.iter().filter(|e| listed(e) && f.keeps(e)).count();
         let label = |f: Filter| format!("{} ({})", crate::i18n::tr(f.label()), count(f));
         let mut fui = ui.new_child(UiBuilder::new().max_rect(filter));
         crate::ui::select::Select::from_id_salt("plugin_filter").width(FILTER_W).selected_text(label(self.filter)).show_ui(&mut fui, |ui| {

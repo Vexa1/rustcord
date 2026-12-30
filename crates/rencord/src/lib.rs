@@ -238,6 +238,12 @@ pub struct Rencord {
     pub theme: ThemeConfig,
 }
 
+/// Part of RustCord rather than a plugin: always on, set in RustCord's own settings, and not
+/// on the plugin page. (FakeNitro: custom emoji and stickers anywhere, every stream quality.)
+pub fn is_built_in(id: &str) -> bool {
+    id == plugins::fake_nitro::ID
+}
+
 impl Entry {
     /// Run one of the plugin's hooks. A plugin that panics is disabled
     /// instead of taking the client down, and the hook gives `fallback`.
@@ -278,7 +284,7 @@ impl Rencord {
                     plugin.load_state(state, &Cx { me: None, settings: &settings });
                 }
                 Entry {
-                    enabled: saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
+                    enabled: is_built_in(meta.id) || saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
                     settings,
                     plugin,
                     meta,
@@ -316,7 +322,9 @@ impl Rencord {
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                if let Err(e) = std::fs::write(path, json) {
+                // Written whole then renamed, so a crash never leaves half a file.
+                let tmp = path.with_extension("json.tmp");
+                if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
                     log::error!("couldn't save Rencord config: {e}");
                 }
             }
@@ -344,7 +352,7 @@ impl Rencord {
     pub fn set_enabled(&mut self, index: usize, enabled: bool) {
         let me = self.me;
         let Some(e) = self.entries.get_mut(index) else { return };
-        if e.enabled == enabled {
+        if e.enabled == enabled || is_built_in(e.meta.id) {
             return;
         }
         e.enabled = enabled;

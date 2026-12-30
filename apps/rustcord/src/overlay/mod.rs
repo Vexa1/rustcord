@@ -13,7 +13,8 @@
 //! fullscreen simply covers it (borderless and windowed games don't).
 //!
 //! What it costs:
-//! - Off: nothing.
+//! - Off: nothing (on macOS, the shortcut that turns it on is one key registered with the
+//!   system, which costs nothing until it is pressed).
 //! - On, no game in front: a watch on the window in front (Windows: a
 //!   WinEvent hook on RustCord's main thread; X11: a thread asleep until the
 //!   active window changes; macOS: a notification when another app comes to
@@ -23,7 +24,8 @@
 //!   context of its own drawn on the CPU only when what it shows changes,
 //!   into windows the size of the pinned widgets. RustCord's frame hashes
 //!   what the overlay would show (no allocation) and sends a new copy only
-//!   when that changed. When the game leaves the front, the thread ends and
+//!   when that changed. A few seconds without a change, the thread gives back its
+//!   fonts and textures and only the windows' pictures stay. When the game leaves the front, the thread ends and
 //!   its windows are destroyed.
 //!
 //! The game keeps the keyboard: the overlay's windows don't come to the
@@ -269,6 +271,11 @@ impl RustCord {
     /// Once a frame: start or stop the overlay, take what it reports, and
     /// send it what it shows when that changed.
     pub fn overlay_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if sys::switched(ctx, self.voice_ui.prefs.overlay_switch_key()) {
+            self.voice_ui.prefs.game_overlay = !self.voice_ui.prefs.game_overlay;
+            self.voice_ui.changed();
+        }
         let on = self.voice_ui.prefs.game_overlay;
         // (Game Mode needs to know of games too.)
         let watch_wanted = on || self.prefs.game_mode != crate::hibernate::GameMode::Off;
@@ -608,6 +615,7 @@ impl RustCord {
             prefs.overlay_only_speaking,
             prefs.overlay_max_users,
             prefs.overlay_clickable,
+            prefs.overlay_animations && !self.prefs.reduced_motion,
         )
             .hash(&mut h);
         for kind in crate::voice_call::OverlayWidgetKind::ALL {
@@ -681,6 +689,7 @@ impl RustCord {
             only_speaking: prefs.overlay_only_speaking,
             max_users: prefs.overlay_max_users as usize,
             clickable_regions: prefs.overlay_clickable,
+            animations: prefs.overlay_animations && !self.prefs.reduced_motion,
             voice: None,
             chat: None,
             notices: self.overlay.notices.iter().cloned().collect(),
@@ -887,6 +896,7 @@ mod tests {
             only_speaking: false,
             max_users: 8,
             clickable_regions: true,
+            animations: false,
             voice: Some(voice),
             chat: Some(chat),
             notices,
@@ -948,6 +958,37 @@ mod tests {
             println!("{kind:?} {rect:?}: {spots} spots, {} don't drag", stuck.iter().filter(|s| s.starts_with(&format!("{kind:?}"))).count());
         }
         assert!(stuck.is_empty(), "{stuck:?}");
+    }
+
+    /// A new message pops in, stands still (nothing is drawn meanwhile), fades and is gone.
+    #[test]
+    fn a_message_pops_in_and_fades_out_only_with_animations() {
+        use std::time::Duration;
+        let now = Instant::now();
+        // Frames asked for soon (it moves) or not, and whether anything shows.
+        let at = |animations: bool, age: u64| {
+            let mut model = full_model(now);
+            (model.animations, model.voice) = (animations, None);
+            model.layout.quick_actions.pinned = false;
+            let ctx = egui::Context::default();
+            crate::style::install_fonts(&ctx);
+            let mut state = ui::State::default();
+            let mut out = ui::Output::default();
+            let mut delay = Duration::MAX;
+            for frame in 0..30 {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), time: Some(f64::from(frame)), ..Default::default() };
+                let image = |_: ImageKey| None;
+                let input = ui::Input { model: &model, unlocked: false, image: &image, now: now + Duration::from_millis(age), refused: false, fullscreen: false };
+                let full = ctx.run(raw, |ctx| out = ui::show(ctx, &mut state, &input));
+                delay = full.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            (delay < Duration::from_millis(50), !out.islands.is_empty())
+        };
+        assert_eq!(at(true, 50), (true, true));
+        assert_eq!(at(true, 1000), (false, true));
+        assert_eq!(at(true, 4900), (true, true));
+        assert!(!at(true, 5100).1);
+        assert_eq!(at(false, 50), (false, true));
     }
 
     /// The overlay's frames as pictures: RUSTCORD_OVERLAY_SHOTS=<folder>

@@ -77,9 +77,9 @@ impl RustCord {
         self.plugin_search.suggestions(ui, t, field, entries, &hits);
         let words = plugin_search::words(&self.plugin_search.query);
         let filter = self.plugin_search.filter;
-        let total = entries.len();
+        let total = entries.iter().filter(|e| plugin_search::listed(e)).count();
         let summary = if words.is_empty() && filter == Filter::All {
-            trf("Plugins: {total} · Enabled: {enabled}", &[("total", &total), ("enabled", &entries.iter().filter(|e| e.enabled).count())])
+            trf("Plugins: {total} · Enabled: {enabled}", &[("total", &total), ("enabled", &entries.iter().filter(|e| plugin_search::listed(e) && e.enabled).count())])
         } else {
             trf("Plugins: {shown} of {total}", &[("shown", &hits.len()), ("total", &total)])
         };
@@ -217,7 +217,7 @@ fn front(ui: &mut Ui, t: &Theme, entries: &[Entry], external: &rencord::wasm::Ex
     for (section, rect) in sections.iter().zip(grid(ui, sections.len(), BOX_H)) {
         let (total, enabled) = match section {
             Section::Category(c) => {
-                let mine = entries.iter().filter(|e| e.meta.category == *c);
+                let mine = entries.iter().filter(|e| plugin_search::listed(e) && e.meta.category == *c);
                 (mine.clone().count(), mine.filter(|e| e.enabled).count())
             }
             Section::External => (external.entries().len(), external.entries().iter().filter(|e| e.enabled()).count()),

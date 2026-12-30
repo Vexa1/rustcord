@@ -414,7 +414,7 @@ impl RustCord {
             });
         });
         if let Some((user, pos)) = open_profile {
-            self.open_profile(user, guild, pos);
+            self.click_profile(user, guild, pos);
             return;
         }
         if close {

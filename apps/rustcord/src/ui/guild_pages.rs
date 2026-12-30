@@ -2111,7 +2111,7 @@ impl RustCord {
             MembersAction::More => self.members_fetch(true),
             // Discord: a row opens the member's Mod View when you may, else their profile.
             MembersAction::Open(u, _) if self.can_mod_view(gid) => self.open_mod_view(gid, *u),
-            MembersAction::Open(u, at) => self.open_profile(*u, Some(gid), at),
+            MembersAction::Open(u, at) => self.click_profile(*u, Some(gid), at),
         }
     }
 

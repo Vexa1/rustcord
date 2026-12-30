@@ -4232,7 +4232,7 @@
   "Voice disconnected: {r}": "Голосове з'єднання розірвано: {r}",
   "Voice message recording stopped.": "Запис голосового повідомлення зупинено.",
   "Voice needs a real account (this is the demo).": "Для голосу потрібен справжній обліковий запис (це демо).",
-  "Voice reconnecting: the stream stopped.": "Голос перепідключається: трансляцію зупинено.",
+  "Voice reconnecting: the stream comes back by itself.": "Голос перепідключається: трансляція відновиться сама.",
   "Voice server": "Голосовий сервер",
   "Volume: {n}%": "Гучність: {n}%",
   "Vote": "Голосувати",

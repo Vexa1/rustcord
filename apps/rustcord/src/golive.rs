@@ -13,6 +13,7 @@ use crate::backend::Command;
 use crate::ui::button::{Button, Look, Size};
 use crate::style::{bold_font, icon_font, overlay, POPOUT_SHADOW, Theme};
 use discord::model::Id;
+use eframe::egui::epaint::{VideoImage, VideoPixels};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Order, Rect, RichText, Rounding, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -32,11 +33,11 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 pub const MAX_WATCHING: usize = 4;
 /// The Go Live window lists windows (Applications) itself. On Linux the desktop's own picker
 /// chooses the window, so the window shows screens and that picker only.
-const LISTS_WINDOWS: bool = !cfg!(target_os = "linux");
-/// The stream's sound can be limited to chosen applications (Linux, where it is captured one
-/// application at a time); elsewhere it is the shared window's own, or with a screen every
+const LISTS_WINDOWS: bool = cfg!(any(windows, target_os = "macos"));
+/// The stream's sound can be limited to chosen applications (Linux and macOS, where it is
+/// captured one application at a time); elsewhere it is the shared window's own, or with a screen every
 /// application's but RustCord's.
-const PICKS_APPS: bool = cfg!(target_os = "linux");
+const PICKS_APPS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// Stream generations (events of a stopped stream are ignored).
 fn next_gen() -> u64 {
@@ -103,7 +104,7 @@ const STREAM_STABLE: Duration = Duration::from_secs(60);
 /// something Discord won't change its mind about: a refused encryption or codec, malformed
 /// signaling). The reasons are the voice crate's.
 fn connection_lost(reason: &str) -> bool {
-    const LOST: [&str; 16] = [
+    const LOST: [&str; 23] = [
         "connection lost",
         "connection closed",
         // (Opening the next connection failed: the network is still away.)
@@ -121,6 +122,14 @@ fn connection_lost(reason: &str) -> bool {
         "retransmission failed",
         "reception report failed",
         "transport feedback failed",
+        // The call's keys got out of step: a new connection starts with new ones.
+        "DAVE H264 encryption failed",
+        "audio encryption failed",
+        "DAVE proposal validation failed",
+        "DAVE commit validation failed",
+        "DAVE welcome validation failed",
+        "DAVE group does not match",
+        "Unexpected DAVE encryption transition",
     ];
     LOST.iter().any(|r| reason.contains(r))
 }
@@ -145,6 +154,7 @@ pub struct GoLive {
     /// Your own picture on your tile.
     pub preview: Option<egui::TextureHandle>,
     preview_seq: u64,
+    live: crate::live::Live,
 }
 
 impl GoLive {
@@ -155,6 +165,29 @@ impl GoLive {
             log::info!("go live: the game's new window is shared (stream {})", self.gen);
             self.source.id = id;
         }
+    }
+}
+
+/// The streams a call had when its connection was lost. They end with it, and start again
+/// once it is back.
+pub struct Interrupted {
+    channel: Id,
+    since: Instant,
+    own: Option<OwnShare>,
+    watched: Vec<Id>,
+    focused: Option<Id>,
+}
+
+/// Your own stream, as it was: its source, quality, whether it had sound, and whose.
+type OwnShare = (voice::ScreenSource, voice::StreamQuality, bool, Option<Vec<String>>);
+
+impl Interrupted {
+    /// Later than this nobody expects the screen to be shared again by itself.
+    const LONGEST: Duration = Duration::from_secs(90);
+
+    /// Whether it may still start again, with `call` the channel you're in or joining.
+    fn stands(&self, call: Option<Id>, now: Instant) -> bool {
+        call == Some(self.channel) && now.duration_since(self.since) < Self::LONGEST
     }
 }
 
@@ -189,6 +222,7 @@ pub struct Watching {
     requested_at: Instant,
     pub frame: Option<egui::TextureHandle>,
     seq: u64,
+    live: crate::live::Live,
     pub size: (u32, u32),
     pub volume: f32,
     /// Muted for you (the stream's "Mute"); `volume` stays for unmuting.
@@ -269,6 +303,8 @@ pub struct GoLiveUi {
     /// Toggle Screen Share looks for the window of the game you're playing:
     /// the call it was pressed in (its `VoiceSession::gen`), and the answer.
     pub game_window: Option<(u64, std::sync::mpsc::Receiver<Option<voice::ScreenSource>>)>,
+    /// Streams that start again once the call is connected again.
+    pub interrupted: Option<Interrupted>,
     /// The call's "Show New Message Previews".
     pub message_previews: MessagePreviews,
     /// The pass (`cumulative_pass_nr`) in which the call last showed a stream you
@@ -372,13 +408,13 @@ pub struct SharePicker {
     options: Option<(u64, Option<(OptionsSub, f32)>)>,
     /// Linux: the other applications playing sound, listed when Stream Audio first opens.
     playing: Playing,
-    /// Linux: the applications whose sound the stream shares (`None`: all of them), as
+    /// Linux and macOS: the applications whose sound the stream shares (`None`: all of them), as
     /// `voice::set_stream_audio_apps` was last told.
     audio_apps: Option<Vec<String>>,
     opened: u64,
 }
 
-/// Custom's submenus in the Options menu, and Stream Audio's (Linux).
+/// Custom's submenus in the Options menu, and Stream Audio's (Linux and macOS).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OptionsSub {
     Resolution,
@@ -398,52 +434,52 @@ enum PickerMsg {
     Thumb(String, voice::VideoFrame),
 }
 
-/// Copy a frame into a texture (a video frame is opaque, so straight RGBA is
-/// already "premultiplied").
+/// A video frame as the drawing code takes it: its pixels are shared, not copied.
+/// `None`: it has no (whole) picture.
+pub(crate) fn picture(f: &voice::VideoFrame, mirrored: bool) -> Option<VideoImage> {
+    let size = [f.width as usize, f.height as usize];
+    let pixels = match &f.pixels {
+        voice::Pixels::Rgba(rgba) => {
+            if rgba.len() < size[0] * size[1] * 4 {
+                return None;
+            }
+            VideoPixels::Rgba(rgba.clone())
+        }
+        #[cfg(target_os = "macos")]
+        voice::Pixels::Surface(surface) => VideoPixels::Surface(surface.clone()),
+    };
+    (size[0] > 0 && size[1] > 0).then_some(VideoImage { size, pixels, mirrored })
+}
+
+/// Show a frame in a texture.
 pub(crate) fn upload(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return;
+    if let Some(image) = picture(f, false) {
+        show(ctx, slot, name, image);
     }
-    // Opaque RGBA bytes are already Color32's layout: one memcpy, not a
-    // per-pixel conversion (a 1440p frame is 14.7 MB, many times a second).
-    let pixels: Vec<Color32> = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]).to_vec();
-    show(ctx, slot, name, egui::ColorImage { size: [w, h], pixels });
 }
 
 /// [`upload`], flipped left to right: your own camera as a mirror shows you.
 pub(crate) fn upload_mirrored(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    if let Some(img) = mirrored(f) {
-        show(ctx, slot, name, img);
+    if let Some(image) = picture(f, true) {
+        show(ctx, slot, name, image);
     }
 }
 
-fn mirrored(f: &voice::VideoFrame) -> Option<egui::ColorImage> {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return None;
-    }
-    let pixels = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]);
-    let pixels = pixels.chunks_exact(w).flat_map(|row| row.iter().rev().copied()).collect();
-    Some(egui::ColorImage { size: [w, h], pixels })
-}
-
-fn show(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, img: egui::ColorImage) {
+pub(crate) fn show(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, image: VideoImage) {
     match slot {
-        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-        None => *slot = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
+        Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+        None => *slot = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR)),
     }
 }
 
 #[test]
-fn a_mirrored_picture_flips_each_row_only() {
+fn a_picture_that_stops_short_is_left_alone() {
     let rgba: Vec<u8> = (1..=6u8).flat_map(|p| [p, 0, 0, 255]).collect();
-    let frame = voice::VideoFrame { width: 3, height: 2, rgba: rgba.into(), seq: 1 };
-    let img = mirrored(&frame).unwrap();
-    assert_eq!(img.size, [3, 2]);
-    assert_eq!(img.pixels.iter().map(|p| p.r()).collect::<Vec<_>>(), [3, 2, 1, 6, 5, 4]);
-    // A picture that stops short is left alone.
-    assert!(mirrored(&voice::VideoFrame { height: 3, ..frame }).is_none());
+    let frame = voice::VideoFrame { width: 3, height: 2, pixels: voice::Pixels::Rgba(rgba.into()), seq: 1 };
+    let image = picture(&frame, true).unwrap();
+    assert!(image.size == [3, 2] && image.mirrored);
+    assert!(picture(&voice::VideoFrame { height: 3, ..frame.clone() }, false).is_none());
+    assert!(picture(&voice::VideoFrame { height: 0, ..frame }, false).is_none());
 }
 
 /// A watched stream's picture in `rect`: fitted (or filling it, `cover`),
@@ -780,6 +816,7 @@ impl RustCord {
             requested_at: Instant::now(),
             preview: None,
             preview_seq: 0,
+            live: Default::default(),
         });
     }
 
@@ -937,6 +974,7 @@ impl RustCord {
             requested_at: Instant::now(),
             frame: None,
             seq: 0,
+            live: Default::default(),
             size: (16, 9),
             volume: self.voice_ui.prefs.stream_volumes.get(&streamer.0).map_or(1.0, |v| v / 100.0),
             muted: self.voice_ui.prefs.stream_mutes.contains(&streamer.0),
@@ -992,6 +1030,51 @@ impl RustCord {
         self.share_picker = None;
         self.golive_ui.picking = None;
         self.golive_ui.game_window = None;
+    }
+
+    /// The call's connection was lost and is being opened again: its streams end, but come
+    /// back with it. Whether there are any.
+    pub fn interrupt_streams(&mut self, channel: Id) -> bool {
+        if self.go_live.is_none() && self.watching.is_empty() {
+            return false;
+        }
+        let own = self.go_live.as_ref().map(|g| {
+            let (source, quality, audio) = g.changing.clone().unwrap_or_else(|| (g.source.clone(), g.quality, g.audio));
+            (source, quality, audio, voice::stream_audio_choice())
+        });
+        let watched = self.watching.iter().map(|w| w.streamer).collect();
+        let interrupted = Interrupted { channel, since: Instant::now(), own, watched, focused: self.golive_ui.focused };
+        self.end_streams();
+        self.golive_ui.interrupted = Some(interrupted);
+        true
+    }
+
+    fn resume_streams(&mut self) {
+        let Some(interrupted) = &self.golive_ui.interrupted else { return };
+        if !interrupted.stands(self.voice.as_ref().map(|v| v.channel), Instant::now()) {
+            self.golive_ui.interrupted = None;
+            return;
+        }
+        if !self.voice.as_ref().is_some_and(|v| v.connected) {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        let Some(Interrupted { channel, own, watched, focused, .. }) = self.golive_ui.interrupted.take() else { return };
+        log::info!("streams: the call is back, starting them again");
+        // (Unless you started one meanwhile.)
+        if let Some((source, quality, audio, apps)) = own.filter(|_| self.go_live.is_none()) {
+            voice::set_stream_audio_apps(apps);
+            self.create_stream(source, quality, audio);
+        }
+        for streamer in watched {
+            // (Who stopped streaming meanwhile isn't asked for.)
+            if self.store.voice_flags_in(channel, streamer).streaming {
+                self.watch_stream_beside(streamer);
+            }
+        }
+        if self.watching.iter().any(|w| Some(w.streamer) == focused) {
+            self.focus_stream(focused);
+        }
     }
 
     // ---- gateway ------------------------------------------------------------------
@@ -1111,7 +1194,7 @@ impl RustCord {
                     h.stop();
                 }
                 log::info!("go live: connecting (stream {})", g.gen);
-                self.backend.send(Command::GoLiveConnect { gen: g.gen, cfg: c, source: g.source.clone(), quality: g.quality, audio: g.audio });
+                self.backend.send(Command::GoLiveConnect { gen: g.gen, cfg: c, source: g.source.clone(), quality: g.quality, audio: g.audio, live: g.live.clone() });
             }
         }
         for w in self.watching.iter_mut().filter(|w| !w.setup.started) {
@@ -1123,7 +1206,7 @@ impl RustCord {
                     h.stop();
                 }
                 log::info!("watch: connecting (stream {})", w.gen);
-                self.backend.send(Command::WatchConnect { gen: w.gen, cfg: c });
+                self.backend.send(Command::WatchConnect { gen: w.gen, cfg: c, live: w.live.clone() });
             }
         }
     }
@@ -1249,6 +1332,7 @@ impl RustCord {
             }
             self.toast(crate::i18n::tr("Couldn't connect to the stream. Try again."), true);
         }
+        self.resume_streams();
         // The call went away: so do its streams.
         if self.voice.is_none() && (self.go_live.is_some() || !self.watching.is_empty()) {
             self.end_streams();
@@ -1300,13 +1384,13 @@ impl RustCord {
             if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()).filter(|f| f.seq != w.seq) {
                 w.seq = f.seq;
                 w.size = (f.width, f.height);
-                upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), &f);
+                w.live.upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), picture(&f, false), f.seq);
             }
         }
         if let Some(g) = self.go_live.as_mut() {
             if let Some(f) = g.handle.as_ref().and_then(|h| h.preview()).filter(|f| f.seq != g.preview_seq) {
                 g.preview_seq = f.seq;
-                upload(ctx, &mut g.preview, "go-live-preview", &f);
+                g.live.upload(ctx, &mut g.preview, "go-live-preview", picture(&f, false), f.seq);
             }
         }
     }
@@ -1711,7 +1795,7 @@ impl RustCord {
             for w in self.watching.iter_mut() {
                 w.fullscreen = false;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.set_call_fullscreen(false);
         }
     }
 
@@ -1996,7 +2080,7 @@ impl RustCord {
                         }
                     } else {
                         let mut job = egui::text::LayoutJob::simple_singleline(
-                            crate::i18n::tr("Your desktop asks which screen or window to share.").into(),
+                            crate::i18n::tr(if cfg!(target_os = "linux") { "Your desktop asks which screen or window to share." } else { "Entire Screen" }).into(),
                             medium(14.0),
                             t.text_muted,
                         );
@@ -2015,6 +2099,17 @@ impl RustCord {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
                             };
+                            #[cfg(target_os = "macos")]
+                            if !mute && !self.voice_ui.stream_sound.ready() {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(width - 48.0);
+                                        self.voice_ui.stream_sound.show(ui, &t, false);
+                                    });
+                                });
+                                ui.add_space(16.0);
+                            }
                             match &pk.sources {
                                 None => {
                                     ui.add_space(64.0);
@@ -2232,7 +2327,12 @@ impl RustCord {
                                     }
                                 }
                             }
-                            OptionsSub::Apps => apps_choice = stream_audio_menu(ui, &t, &pk.playing, pk.audio_apps.as_deref()),
+                            OptionsSub::Apps => {
+                                // (A Mac lists what is open too: that can be a lot.)
+                                crate::ui::scroll::vertical().id_salt("share_apps").max_height(360.0).show(ui, |ui| {
+                                    apps_choice = stream_audio_menu(ui, &t, &pk.playing, pk.audio_apps.as_deref());
+                                });
+                            }
                         }
                     });
                 });
@@ -2532,6 +2632,10 @@ pub(crate) fn resolution_label(height: u32) -> String {
     }
 }
 
+/// What Gaming streams at: the first of these you may use. Not 1440p on a Mac, whose video
+/// hardware would work almost twice as hard for it as for 1080p; Custom has it.
+const GAMING: &[(u32, u32)] = if cfg!(target_os = "macos") { &[(1080, 60), (720, 60), (720, 30)] } else { &[(1440, 60), (1080, 60), (720, 60), (720, 30)] };
+
 /// What a Stream Mode streams at for this account and server, from Discord's
 /// preset table: Gaming the best of 1440p60, 1080p60, 720p60 and 720p30 that
 /// you may use; Screenshare the screen's own size at 15 FPS with Nitro and at
@@ -2542,7 +2646,7 @@ pub(crate) fn preset_quality(preset: u8, premium_type: u8, guild_tier: Option<u8
         voice::StreamQuality { max_height, fps }
     };
     match preset {
-        PRESET_GAMING => first(&[(1440, 60), (1080, 60), (720, 60), (720, 30)]),
+        PRESET_GAMING => first(GAMING),
         PRESET_SCREENSHARE => first(&[(0, 15), (0, 5)]),
         _ => custom,
     }
@@ -2625,13 +2729,22 @@ mod tests {
         setup.up_since = Some(now);
         assert!(setup.reconnects("Discord stream heartbeat was not acknowledged", now + STREAM_STABLE));
         // The network is still away, or the way for the video went first.
-        for reason in ["Stream connection failed", "Could not connect stream UDP socket", "Voice UDP keepalive failed", "Stream RTCP send failed", "Stream retransmission failed"] {
+        for reason in ["Stream connection failed", "Could not connect stream UDP socket", "Voice UDP keepalive failed", "Stream RTCP send failed", "Stream retransmission failed", "Discord stream encryption change timed out", "DAVE commit validation failed"] {
             assert!(Setup::default().reconnects(reason, now), "{reason}");
         }
         // What is shared ended, or Discord refused the stream: no use trying again.
         for reason in ["Discord voice requires DAVE end-to-end encryption (4017)", "Discord voice: unknown encryption mode (4016)", "Discord did not negotiate encrypted stream media", "Stream DAVE external sender validation failed", "Required stream transport encryption is unavailable", "The selected screen or window stopped sharing", "Discord requested a stream encryption downgrade", "Unsupported stream DAVE version"] {
             assert!(!Setup::default().reconnects(reason, now), "{reason}");
         }
+    }
+
+    #[test]
+    fn streams_come_back_only_to_the_call_they_were_in() {
+        let start = Instant::now();
+        let interrupted = Interrupted { channel: Id(5), since: start, own: None, watched: vec![Id(9)], focused: None };
+        assert!(interrupted.stands(Some(Id(5)), start + Duration::from_secs(60)));
+        assert!(!interrupted.stands(Some(Id(5)), start + Duration::from_secs(91)));
+        assert!(!interrupted.stands(Some(Id(6)), start) && !interrupted.stands(None, start));
     }
 
     #[test]
@@ -2663,8 +2776,9 @@ mod tests {
         assert_eq!(preset_quality(PRESET_GAMING, 0, None, custom), q(720, 30));
         assert_eq!(preset_quality(PRESET_GAMING, 3, Some(0), custom), q(720, 30));
         assert_eq!(preset_quality(PRESET_GAMING, 0, Some(1), custom), q(720, 60));
-        assert_eq!(preset_quality(PRESET_GAMING, 0, Some(2), custom), q(1440, 60));
-        assert_eq!(preset_quality(PRESET_GAMING, 1, None, custom), q(1440, 60));
+        let best = q(GAMING[0].0, GAMING[0].1);
+        assert_eq!(preset_quality(PRESET_GAMING, 0, Some(2), custom), best);
+        assert_eq!(preset_quality(PRESET_GAMING, 1, None, custom), best);
         // Screenshare: Source at 15 FPS with Nitro, at 5 without.
         assert_eq!(preset_quality(PRESET_SCREENSHARE, 0, Some(3), custom), q(0, 5));
         assert_eq!(preset_quality(PRESET_SCREENSHARE, 1, None, custom), q(0, 5));

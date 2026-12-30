@@ -17,6 +17,8 @@ pub use glow;
 pub use painter::{CallbackFn, Painter, PainterError};
 mod misc_util;
 mod shader_version;
+#[cfg(target_os = "macos")]
+mod surface;
 mod vao;
 
 pub use shader_version::ShaderVersion;

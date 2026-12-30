@@ -4233,7 +4233,7 @@
   "Voice disconnected: {r}": "ボイスが切断されました: {r}",
   "Voice message recording stopped.": "ボイスメッセージの録音を停止しました。",
   "Voice needs a real account (this is the demo).": "ボイスには実際のアカウントが必要です（これはデモです）。",
-  "Voice reconnecting: the stream stopped.": "ボイスを再接続中: 配信が停止しました。",
+  "Voice reconnecting: the stream comes back by itself.": "ボイスを再接続中: 配信は自動的に再開します。",
   "Voice server": "ボイスサーバー",
   "Volume: {n}%": "音量: {n}%",
   "Vote": "投票",

@@ -51,6 +51,9 @@ pub enum UserEvent {
         cumulative_pass_nr: u64,
     },
 
+    /// RustCord: a video has a new picture (see `live`).
+    LiveVideo,
+
     /// A request related to [`accesskit`](https://accesskit.dev/).
     #[cfg(feature = "accesskit")]
     AccessKitActionRequest(accesskit_winit::Event),
@@ -77,6 +80,12 @@ pub trait WinitApp {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
     ) -> crate::Result<EventResult>;
+
+    /// RustCord: puts videos' new pictures on screen without running the UI
+    /// (see `live`). Returns when to try again, if it is too soon.
+    fn paint_live(&mut self) -> crate::Result<Option<Instant>> {
+        Ok(None)
+    }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
 

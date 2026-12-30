@@ -4220,7 +4220,7 @@
   "Voice disconnected: {r}": "Rozłączono głos: {r}",
   "Voice message recording stopped.": "Zatrzymano nagrywanie wiadomości głosowej.",
   "Voice needs a real account (this is the demo).": "Głos wymaga prawdziwego konta (to jest wersja demo).",
-  "Voice reconnecting: the stream stopped.": "Ponowne łączenie głosu: stream się zatrzymał.",
+  "Voice reconnecting: the stream comes back by itself.": "Ponowne łączenie głosu: stream sam wróci.",
   "Voice server": "Serwer głosowy",
   "Volume: {n}%": "Głośność: {n}%",
   "Vote": "Głosuj",

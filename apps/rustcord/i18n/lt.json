@@ -4228,7 +4228,7 @@
   "Voice disconnected: {r}": "Balsas atjungtas: {r}",
   "Voice message recording stopped.": "Balso žinutės įrašymas sustabdytas.",
   "Voice needs a real account (this is the demo).": "Balsui reikia tikros paskyros (tai demonstracija).",
-  "Voice reconnecting: the stream stopped.": "Balsas jungiasi iš naujo: transliacija sustojo.",
+  "Voice reconnecting: the stream comes back by itself.": "Balsas jungiasi iš naujo: transliacija atsinaujins pati.",
   "Voice server": "Balso serveris",
   "Volume: {n}%": "Garsas: {n}%",
   "Vote": "Balsuoti",

@@ -439,7 +439,7 @@ async fn exchange() {
     assert!(audio_packets > 0 && video_packets > 0);
     let picture = sink.latest().unwrap();
     assert_eq!(
-        (picture.width, picture.height, picture.rgba.len()),
+        (picture.width, picture.height, picture.rgba().unwrap().len()),
         (320, 240, 320 * 240 * 4)
     );
     // Another source and quality mid-stream: the same connection announces them again, with
@@ -494,6 +494,116 @@ async fn exchange() {
         assert_eq!(seen[0], StreamStatus::Connecting);
         assert!(seen.contains(&StreamStatus::Ready), "{seen:?}");
     }
+}
+
+/// Someone starts watching: whoever watches already loses nothing, neither while the keys
+/// change nor after.
+#[tokio::test]
+async fn another_viewer_interrupts_nobody() {
+    timeout(Duration::from_secs(20), another_viewer()).await.expect("Synthetic Go Live exchange timed out");
+}
+
+async fn another_viewer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (_frames, frames) = tokio::sync::mpsc::channel(3);
+    let (audio_tx, audio) = tokio::sync::mpsc::channel(4);
+    let (ready, keyframe) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let epoch = Arc::new(AtomicU64::new(0));
+    let video = Video {
+        settings: Settings { source: SourceId::Display(1), width: 320, height: 240, fps: 30, cursor: false, audio: true, follow: false },
+        frames,
+        ready: ready.clone(),
+        keyframe: keyframe.clone(),
+        bitrate: Arc::new(AtomicU32::new(0)),
+        audio: Some(audio),
+        audio_epoch: epoch.clone(),
+        failure: Arc::new(OnceLock::new()),
+        stats: Arc::default(),
+    };
+    let sender = tokio::spawn(run_stream(credentials(1), Identity::generate(), Some(video), None, None, |_| {}, url, true, None));
+    let delivery = Delivery::new();
+    let (mut ws, udp, address, _, _) = connect(&listener, &delivery, 1).await;
+    let mut group = Dave::new(1, Some(2), 3).unwrap();
+    let (mut bob, mut charlie) = (Dave::new(2, None, 3).unwrap(), Dave::new(5, None, 3).unwrap());
+    for member in [&mut group, &mut bob, &mut charlie] {
+        member.session.set_external_sender(&delivery.external).unwrap();
+    }
+    let binary = |parts: &[&[u8]]| Message::Binary(parts.concat().into());
+    async fn answer(ws: &mut TestSocket) -> Vec<u8> {
+        loop {
+            if let Message::Binary(data) = message(ws).await {
+                return data.to_vec();
+            }
+        }
+    }
+    bob.connect(&[1, 2]).unwrap();
+    let proposal = delivery.add_proposal(&group, &bob.key_package().unwrap());
+    ws.send(binary(&[&[0, 2, 27], &proposal])).await.unwrap();
+    let (commit, welcome) = Delivery::split(&answer(&mut ws).await);
+    ws.send(binary(&[&[0, 3, 29, 0, 0], &commit])).await.unwrap();
+    bob.group_changed(30, &[&[0, 0], welcome.as_slice()].concat()).unwrap();
+    // Now the second one comes, and the keys change for it a while later.
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let transport = Encryption::new(&[7; 32]);
+    let mut packet = [0; MAX_PACKET + 1];
+    let (mut heard, mut step, mut announced, mut last) = (0, 0, 0, None);
+    while heard < 100 {
+        tokio::select! {
+            _ = tick.tick() => {
+                if step > 0 {
+                    assert!(ready.load(Ordering::Acquire), "the picture stopped at {heard}");
+                }
+                let samples = (0..STREAM_AUDIO_FRAME).map(|i| (i as f32 * 0.06).sin() * 0.3).collect();
+                let _ = audio_tx.try_send(AudioChunk { samples, epoch: epoch.load(Ordering::Acquire) });
+                if step == 0 && heard >= 20 {
+                    step = 1;
+                    keyframe.store(false, Ordering::Release);
+                    event(&mut ws, json!({"op":11,"d":{"user_ids":["5"]}})).await;
+                    bob.connect(&[5]).unwrap();
+                    bob.ready = true;
+                    charlie.connect(&[1, 2, 5]).unwrap();
+                    let proposal = delivery.add_proposal(&bob, &charlie.key_package().unwrap());
+                    bob.proposals(&proposal).unwrap();
+                    ws.send(binary(&[&[0, 4, 27], &proposal])).await.unwrap();
+                }
+                if step == 2 && heard >= 60 {
+                    step = 3;
+                    assert!(!keyframe.load(Ordering::Acquire));
+                    event(&mut ws, json!({"op":22,"d":{"transition_id":7}})).await;
+                    bob.execute(7).unwrap();
+                    charlie.execute(7).unwrap();
+                }
+            }
+            result = udp.recv_from(&mut packet) => {
+                let (length, from) = result.unwrap();
+                assert_eq!(from, address);
+                let Some(rtp) = transport.open(&packet[..length]).filter(|rtp| rtp.payload_type == 120) else { continue };
+                assert!(last.is_none_or(|last: u16| rtp.sequence == last.wrapping_add(1)));
+                last = Some(rtp.sequence);
+                bob.session.decrypt(1, davey::MediaType::AUDIO, &rtp.payload).expect("Bob can't hear it");
+                if heard >= 80 {
+                    charlie.session.decrypt(1, davey::MediaType::AUDIO, &rtp.payload).expect("Charlie can't hear it");
+                }
+                heard += 1;
+            }
+            next = message(&mut ws) => match next {
+                Message::Binary(data) if step == 1 => {
+                    step = 2;
+                    let (commit, welcome) = Delivery::split(&data);
+                    ws.send(binary(&[&[0, 5, 29, 0, 7], &commit])).await.unwrap();
+                    bob.group_changed(29, &[&[0, 7], commit.as_slice()].concat()).unwrap();
+                    charlie.group_changed(30, &[&[0, 7], welcome.as_slice()].concat()).unwrap();
+                }
+                Message::Text(text) => announced += u32::from(serde_json::from_str::<Value>(&text).unwrap()["op"] == 12),
+                _ => {}
+            },
+        }
+    }
+    // Who came is told what is sent, and gets a key frame.
+    assert_eq!((step, announced), (3, 2));
+    assert!(keyframe.load(Ordering::Acquire));
+    sender.abort();
 }
 
 /// Sound left waiting by a hiccup catches up instead of staying late until the share ends;

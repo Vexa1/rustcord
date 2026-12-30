@@ -112,6 +112,7 @@ const GROUPS: &[(&str, &[Shortcut])] = &[
             edit(all("Navigate to current call", &[&[K::Mod, K::Shift, K::Alt, K::Text("V")]]), &["current_call"]),
             edit(all("Toggle between last server and DMs", &[&[K::Mod, K::Alt, K::Right]]), &["last_server"]),
             edit(all("Toggle QuickSwitcher", &[&[K::Mod, K::Text("K")]]), &["quick_switcher"]),
+            edit(all("Search Everywhere", &[&[K::Mod, K::Shift, K::Text("F")]]), &["search_everywhere"]),
             edit(all("Create or join a server", &[&[K::Mod, K::Shift, K::Text("N")]]), &["create_server"]),
         ],
     ),
@@ -234,6 +235,7 @@ pub const COMBOS_TOGGLE: &[KeyToken] = &[K::Mod, K::Text("/")];
 pub(crate) enum Action {
     Reload,
     QuickSwitcher,
+    SearchEverywhere,
     Settings,
     Combos,
     Search,
@@ -359,6 +361,7 @@ struct KeybindSpec {
 const SPECS: &[KeybindSpec] = &[
     KeybindSpec { id: "reload", action: Action::Reload, defaults: &[Def::modified(Key::R, false, false).any_shift()] },
     KeybindSpec { id: "quick_switcher", action: Action::QuickSwitcher, defaults: &[Def::modified(Key::K, false, false)] },
+    KeybindSpec { id: "search_everywhere", action: Action::SearchEverywhere, defaults: &[Def::modified(Key::F, false, true)] },
     KeybindSpec { id: "settings", action: Action::Settings, defaults: &[Def::modified(Key::Comma, false, false)] },
     KeybindSpec {
         id: "combos",
@@ -928,6 +931,13 @@ impl RustCord {
                     } else if !other_dialog_up(ctx) {
                         self.shortcuts_open = false;
                         self.open_switcher(ctx);
+                    }
+                }
+                Action::SearchEverywhere => {
+                    if self.universal.is_some() || !other_dialog_up(ctx) {
+                        self.shortcuts_open = false;
+                        self.close_switcher(ctx);
+                        self.toggle_universal(ctx);
                     }
                 }
                 Action::Settings => {

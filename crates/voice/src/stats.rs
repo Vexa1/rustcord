@@ -22,6 +22,8 @@ pub(crate) enum Engine {
     Nvenc = 4,
     /// Linux Go Live on an Intel or AMD GPU (GStreamer's VA-API encoders).
     VaApi = 5,
+    VideoToolboxHardware = 6,
+    VideoToolbox = 7,
 }
 impl Engine {
     pub fn name(self) -> &'static str {
@@ -32,6 +34,8 @@ impl Engine {
             Self::OpenH264 => "OpenH264",
             Self::Nvenc => "NVENC (hardware)",
             Self::VaApi => "VA-API (hardware)",
+            Self::VideoToolboxHardware => "VideoToolbox (hardware)",
+            Self::VideoToolbox => "VideoToolbox",
         }
     }
     fn from_u8(value: u8) -> Self {
@@ -41,6 +45,8 @@ impl Engine {
             3 => Self::OpenH264,
             4 => Self::Nvenc,
             5 => Self::VaApi,
+            6 => Self::VideoToolboxHardware,
+            7 => Self::VideoToolbox,
             _ => Self::Unknown,
         }
     }

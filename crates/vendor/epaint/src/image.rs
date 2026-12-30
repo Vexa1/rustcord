@@ -16,6 +16,37 @@ pub enum ImageData {
 
     /// Used for the font texture.
     Font(FontImage),
+
+    /// RustCord: a video's picture, not copied into a [`ColorImage`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Video(VideoImage),
+}
+
+/// RustCord: a picture of a video (or a screen being shared), which whoever
+/// decoded it still holds: only the painter reads it. It covers the whole
+/// texture and has no transparency.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoImage {
+    pub size: [usize; 2],
+    pub pixels: VideoPixels,
+    /// Drawn left to right swapped (your own camera).
+    pub mirrored: bool,
+}
+
+/// RustCord: where a [`VideoImage`]'s pixels are.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VideoPixels {
+    /// RGBA, row by row from the top.
+    Rgba(Arc<Vec<u8>>),
+    /// In memory the graphics card shares: OpenGL draws from it as it is.
+    #[cfg(target_os = "macos")]
+    Surface(macvideo::PixelBuffer),
+}
+
+impl From<VideoImage> for ImageData {
+    fn from(image: VideoImage) -> Self {
+        Self::Video(image)
+    }
 }
 
 impl ImageData {
@@ -23,6 +54,7 @@ impl ImageData {
         match self {
             Self::Color(image) => image.size,
             Self::Font(image) => image.size,
+            Self::Video(image) => image.size,
         }
     }
 
@@ -36,7 +68,7 @@ impl ImageData {
 
     pub fn bytes_per_pixel(&self) -> usize {
         match self {
-            Self::Color(_) | Self::Font(_) => 4,
+            Self::Color(_) | Self::Font(_) | Self::Video(_) => 4,
         }
     }
 }

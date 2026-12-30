@@ -221,7 +221,7 @@ fn parse_date(v: &str) -> Option<chrono::NaiveDate> {
 
 /// The first message ID of `day`, from your local midnight, as Discord web
 /// works it out for `before:` / `during:` / `after:`.
-fn day_start(day: chrono::NaiveDate) -> Option<Id> {
+pub(super) fn day_start(day: chrono::NaiveDate) -> Option<Id> {
     let t = day.and_hms_opt(0, 0, 0)?.and_local_timezone(chrono::Local).earliest()?;
     let ms = u64::try_from(t.timestamp_millis()).ok()?.checked_sub(DISCORD_EPOCH)?;
     Some(Id(ms << 22))
@@ -382,7 +382,7 @@ impl RustCord {
         let by_username = pool.iter().find(|(u, _)| same(&u.username, name)).map(|(u, _)| u.id);
         let by_name = || {
             pool.iter()
-                .find(|(u, nick)| u.global_name.as_deref().is_some_and(|g| same(g, name)) || nick.as_deref().is_some_and(|n| same(n, name)))
+                .find(|(u, nick)| u.global_name.as_deref().is_some_and(|g| same(g, name)) || nick.is_some_and(|n| same(n, name)))
                 .map(|(u, _)| u.id)
         };
         let anyone = || self.store.users.values().find(|u| same(&u.username, name)).map(|u| u.id);
@@ -507,22 +507,11 @@ impl RustCord {
             Filter::In if hiding && !in_guild => Vec::new(),
             Filter::From | Filter::Mentions => {
                 let q = q.trim_start_matches('@');
-                let rank = |u: &User, nick: &Option<String>| -> Option<u8> {
-                    let names = [Some(u.username.as_str()), u.global_name.as_deref(), nick.as_deref()];
-                    let names = names.iter().flatten().map(|n| n.to_lowercase());
-                    let names: Vec<String> = names.collect();
-                    if names.iter().any(|n| n.starts_with(q)) {
-                        Some(0)
-                    } else if names.iter().any(|n| n.contains(q)) {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                };
-                let mut users: Vec<(u8, User, Option<String>)> =
-                    self.mention_pool(ch).into_iter().filter_map(|(u, nick)| Some((rank(&u, &nick)?, u, nick))).collect();
+                let rank = |u: &User, nick: Option<&str>| super::mentions::name_rank([u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.unwrap_or("")].as_slice(), q);
+                let mut users: Vec<(u8, &User, Option<&str>)> =
+                    self.mention_pool(ch).into_iter().filter_map(|(u, nick)| Some((rank(u, nick)?, u, nick))).collect();
                 users.sort_by_key(|(r, _, _)| *r);
-                users.into_iter().take(MAX_VALUES).map(|(_, u, nick)| Row::User(u, nick)).collect()
+                users.into_iter().take(MAX_VALUES).map(|(_, u, nick)| Row::User(u.clone(), nick.map(str::to_string))).collect()
             }
             Filter::In if self.cross_dm_search(ch) => {
                 let names = self.dm_pool().into_iter().map(|(_, n)| n).filter(|n| n.to_lowercase().contains(&q));

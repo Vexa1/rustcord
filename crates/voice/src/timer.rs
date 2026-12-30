@@ -13,9 +13,14 @@
 //! process out of that power throttling until the last one ends.
 use std::future::Future;
 
+///
+/// macOS does as much to an app whose window is covered ("App Nap"): there the
+/// request is an activity that has to be on time.
 pub(crate) struct Resolution {
     #[cfg(target_os = "windows")]
     raised: bool,
+    #[cfg(target_os = "macos")]
+    _awake: macvideo::awake::Awake,
 }
 
 #[cfg(target_os = "windows")]
@@ -69,6 +74,8 @@ impl Resolution {
         Self {
             #[cfg(target_os = "windows")]
             raised,
+            #[cfg(target_os = "macos")]
+            _awake: macvideo::awake::Awake::new(),
         }
     }
 }
@@ -151,6 +158,8 @@ impl Realtime {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(target_os = "macos")]
+            macvideo::awake::urgent_thread();
             let _ = (what, capture);
             Self {}
         }
@@ -195,6 +204,9 @@ where
             // The call's own loop carries the microphone and everything you hear; stream
             // loops pace video and stay at normal priority.
             let _realtime = (name == "rustcord-voice").then(|| Realtime::acquire("media"));
+            // (On a Mac nothing is below normal: a stream's packets leave on time too.)
+            #[cfg(target_os = "macos")]
+            macvideo::awake::urgent_thread();
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

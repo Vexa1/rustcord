@@ -674,7 +674,7 @@ impl RustCord {
             // Like Discord: a friend's row opens your DM, others their profile.
             action = Some(match row.kind {
                 1 => FriendAction::Message(row.id),
-                _ => FriendAction::Profile(row.id, resp.interact_pointer_pos().unwrap_or(rect.center())),
+                _ => FriendAction::Profile(row.id, rect.left_top() + vec2(180.0, 40.0)),
             });
         }
         if action.is_none() && resp.secondary_clicked() {
@@ -696,7 +696,7 @@ impl RustCord {
             }
             Some(FriendAction::Profile(id, at)) => {
                 if let Some(u) = self.store.users.get(&id).cloned() {
-                    self.open_profile(u, None, at + vec2(12.0, -40.0));
+                    self.click_profile(u, None, at + vec2(12.0, -40.0));
                 }
             }
             Some(FriendAction::Menu(id, at, full)) => {
@@ -1013,7 +1013,7 @@ impl RustCord {
             }
         }
         if action.is_none() && resp.clicked() {
-            action = Some(FriendAction::Profile(first, resp.interact_pointer_pos().unwrap_or(rect.left_top()) - vec2(340.0, 0.0)));
+            action = Some(FriendAction::Profile(first, rect.left_top() + vec2(-340.0, 40.0)));
         }
         action
     }
@@ -1108,7 +1108,7 @@ impl RustCord {
                 paint_avatar(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), Some(user.avatar_or_default(48)), user.display_name());
             }
         }
-        let action = resp.clicked().then(|| FriendAction::Profile(g.user, resp.interact_pointer_pos().unwrap_or(rect.left_top()) - vec2(340.0, 0.0)));
+        let action = resp.clicked().then(|| FriendAction::Profile(g.user, rect.left_top() + vec2(-340.0, 40.0)));
         (action, rich && (timer || bar))
     }
 

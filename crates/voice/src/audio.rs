@@ -52,6 +52,8 @@ pub fn call_input_level_db() -> f32 {
 /// mic test ends there). A missing device never ends a call: a headset can sleep or switch
 /// Bluetooth profiles for minutes, and the person stays in the channel.
 const MAX_RECOVERY_ATTEMPTS: u8 = 24;
+/// The worker's longest sleep while a call runs: what nobody wakes it for waits this long.
+const TURN: Duration = Duration::from_millis(20);
 const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 /// How long a live call waits between attempts while its devices stay away.
 const RECOVERY_PATIENCE: Duration = Duration::from_secs(5);
@@ -78,6 +80,8 @@ pub(crate) struct Gate {
     /// Mic test: processed microphone level (dBFS as f32 bits), and how often it was read.
     level: AtomicU32,
     level_reads: AtomicU64,
+    /// The worker, woken for each microphone frame.
+    worker: std::sync::OnceLock<std::thread::Thread>,
 }
 impl Default for Gate {
     fn default() -> Self {
@@ -97,6 +101,7 @@ impl Default for Gate {
             flush: AtomicBool::new(false),
             level: AtomicU32::new((-100.0f32).to_bits()),
             level_reads: AtomicU64::new(0),
+            worker: std::sync::OnceLock::new(),
         }
     }
 }
@@ -191,6 +196,10 @@ impl Audio {
             sounds: std::sync::Mutex::new(sounds),
         })
     }
+    /// The worker's thread, to be woken when there is something to play.
+    pub fn waker(&self) -> std::thread::Thread {
+        self.thread.clone()
+    }
     /// Mic test level in dBFS; reading it keeps the test running.
     pub fn test_level(&self) -> f32 {
         self.gate.level_reads.fetch_add(1, Ordering::AcqRel);
@@ -253,6 +262,7 @@ impl Audio {
         if self.gate.deafened.swap(deafened, Ordering::AcqRel) != deafened {
             self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
         }
+        self.thread.unpark();
     }
 }
 impl Drop for Audio {
@@ -273,6 +283,7 @@ fn worker(
 ) {
     // Relays every frame between the devices and the media loop: late here is heard.
     let _realtime = (!loopback).then(|| crate::timer::Realtime::acquire("audio worker"));
+    let _ = gate.worker.set(std::thread::current());
     let mut streams: Option<(u64, Streams)> = None;
     let mut processing = crate::settings::Processing::default();
     let mut devices = crate::settings::device_revision();
@@ -503,6 +514,10 @@ fn worker(
             // The sensitivity and meters judge the microphone's own level, not the gain
             // control's: raised room noise must not open the gate.
             let raised = processing.apply(&mut frame);
+            let before = processing.recalled();
+            if !before.is_empty() {
+                active.send_gate.recall(&before);
+            }
             // "Listen to Microphone": your own voice, mixed in by the speaker callback.
             // A full ring drops the frame, which bounds the delay.
             if !loopback && crate::settings::listen_to_mic() {
@@ -559,7 +574,9 @@ fn worker(
                 }
             }
         }
-        std::thread::park_timeout(Duration::from_millis(5));
+        // Woken for every frame, either way. (It used to look 200 times a second: most of a
+        // quiet call's wake-ups.)
+        std::thread::park_timeout(TURN);
     }
     gate.stopped.store(true, Ordering::Release);
     drop(streams);
@@ -1133,6 +1150,9 @@ impl Capture {
             let sample = self.downmix.mix(&values[..channels.min(8)]);
             self.sample(sample);
         }
+        if std::mem::take(&mut self.framer.filled) && let Some(worker) = gate.worker.get() {
+            worker.unpark();
+        }
         if std::mem::take(&mut self.framer.overrun) {
             // The worker fell 320 ms behind: start over from fresh audio.
             crate::health::count(&crate::health::CAPTURE_OVERRUNS);
@@ -1148,7 +1168,7 @@ impl Capture {
             media_generation: 0,
             downmix: crate::mic::Downmix::new(channels, rate),
             resampler: crate::mic::Resampler::new(rate),
-            framer: Framer { frame: [0.0; 960], index: 0, output, overrun: false },
+            framer: Framer { frame: [0.0; 960], index: 0, output, filled: false, overrun: false },
         }
     }
     fn reset(&mut self) {
@@ -1170,6 +1190,8 @@ struct Framer {
     frame: Frame,
     index: usize,
     output: rtrb::Producer<Frame>,
+    /// A frame went out in this callback.
+    filled: bool,
     overrun: bool,
 }
 impl Framer {
@@ -1178,6 +1200,7 @@ impl Framer {
         self.index += 1;
         if self.index == 960 {
             self.overrun |= self.output.push(self.frame).is_err();
+            self.filled = true;
             self.index = 0;
         }
     }

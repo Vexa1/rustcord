@@ -472,9 +472,17 @@ impl Dave {
     pub fn contains(&self, user: u64) -> bool {
         self.transport_only || self.participants.contains(&user)
     }
-    /// Media may be sent: the keys are there and are not about to change.
+    /// Media may be sent. That includes the time between a new epoch and everyone having it:
+    /// until Discord says so ([`Self::execute`]) it goes out with the epoch's key before, which
+    /// all who were there keep for ten seconds. (Waiting for that instead stopped everyone's
+    /// picture for up to two seconds whenever somebody came or went.)
     pub fn can_send(&self) -> bool {
-        self.ready && !self.transitioning() && (self.transport_only || self.session.is_ready())
+        self.ready && self.pending_protocol.is_none() && (self.transport_only || self.session.is_ready())
+    }
+    /// Whether Discord may execute transition `id` now. Of one that another has overtaken
+    /// there is nothing left to do.
+    pub fn expects(&self, id: u16) -> bool {
+        self.pending_protocol == Some(id) || self.pending == Some(id)
     }
     pub fn encrypt_opus(&mut self, opus: &[u8]) -> Result<Vec<u8>, &'static str> {
         if self.transport_only {
@@ -824,6 +832,7 @@ impl Dave {
         }
         self.validate_group()?;
         self.pending = None;
+        self.session.use_next_key();
         self.ready = true;
         Ok(())
     }

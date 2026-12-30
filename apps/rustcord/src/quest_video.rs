@@ -1,5 +1,5 @@
 //! Watching a video quest inside RustCord. The quest's MP4 is downloaded,
-//! decoded frame by frame with Windows' Media Foundation at real speed and
+//! decoded frame by frame with the system's own decoder at real speed and
 //! shown in a player window. While it plays, the watched time is reported to
 //! Discord the way its own client does (`POST /quests/{id}/video-progress`
 //! with `{"timestamp": seconds}`), so the quest completes when you've watched
@@ -48,12 +48,12 @@ impl Drop for QuestVideo {
 }
 
 /// Largest frame kept (the window is at most this big).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const MAX_W: usize = 960;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const MAX_H: usize = 540;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fit(frame: &crate::video::FrameRows) -> ColorImage {
     crate::video::fit_within(frame, MAX_W, MAX_H)
 }
@@ -97,7 +97,7 @@ impl QuestVideo {
 }
 
 /// Decode at real speed, skipping what was already watched.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn play(bytes: &[u8], start_at: f64, shared: &Arc<Mutex<Shared>>, stop: &Arc<AtomicBool>, ctx: &egui::Context) -> Result<(), String> {
     let mut clock: Option<(std::time::Instant, f64)> = None;
     crate::video::mp4_frames(bytes, &fit, &mut |ts, img| {
@@ -131,7 +131,7 @@ fn play(bytes: &[u8], start_at: f64, shared: &Arc<Mutex<Shared>>, stop: &Arc<Ato
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn play(_: &[u8], _: f64, _: &Arc<Mutex<Shared>>, _: &Arc<AtomicBool>, _: &egui::Context) -> Result<(), String> {
     Err(crate::i18n::tr("Video quests play on Windows only for now.").into())
 }

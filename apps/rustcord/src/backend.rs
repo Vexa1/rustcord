@@ -52,6 +52,8 @@ pub enum Command {
     FetchMessages { channel: Id, page: crate::store::Page },
     /// Read a channel's saved history from disk for the UI (off its thread).
     LoadCachedMessages { account: Id, channel: Id },
+    /// The same for channels that aren't open yet, only the newest messages of each.
+    WarmMessages { account: Id, channels: Vec<Id> },
     /// Messages around one (paced like history), answered as `Event::Api`.
     FetchAround { tag: String, channel: Id, around: Id, limit: u8 },
     Send(OutgoingMessage),
@@ -93,6 +95,8 @@ pub enum Command {
     /// Subscribe to a server's member list for a channel (op 37), first
     /// `windows` × 100 rows.
     SubscribeMembers { guild: Id, channel: Id, windows: usize },
+    /// A channel RustCord doesn't have (an archived thread, a closed DM), to go to `msg` in it.
+    FetchChannel { channel: Id, msg: Id },
     /// Ask for a server's events as they happen without opening it (the
     /// server of the call you're in): see `guild_subscription`.
     SubscribeGuild(Id),
@@ -270,6 +274,8 @@ pub enum Command {
     /// Ask the registry whether these users are on RustCord (profiles being drawn).
     RegistryLookup(Vec<Id>),
     /// Op 8 by name: members whose username / nickname starts with `query`.
+    /// One place of a Search Everywhere: your DMs (no `place`) or a server.
+    SearchPlace { run: u64, place: Option<Id>, filters: discord::http::SearchQuery },
     SearchMembers { guild: Id, query: String },
     /// Go Live, op 18: ask to stream in this call.
     /// `region`: the channel's Region Override, or the DM call's region.
@@ -281,9 +287,9 @@ pub enum Command {
     /// Op 22.
     StreamSetPaused { key: String, paused: bool },
     /// Open your stream's media connection (needs the running call).
-    GoLiveConnect { gen: u64, cfg: voice::StreamConfig, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool },
+    GoLiveConnect { gen: u64, cfg: voice::StreamConfig, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool, live: crate::live::Live },
     /// Open a watched stream's media connection.
-    WatchConnect { gen: u64, cfg: voice::StreamConfig },
+    WatchConnect { gen: u64, cfg: voice::StreamConfig, live: crate::live::Live },
     /// A request of the login page to Discord's API, made on RustCord's own
     /// connection (see `discord::http::page_request`) unless `wanted` is
     /// cleared first (the login is RustCord's, or the page is gone); `reply`
@@ -313,6 +319,7 @@ pub enum Event {
     Messages { channel: Id, page: crate::store::Page, result: Result<Vec<Message>, String> },
     /// A channel's saved history read from disk (`None` if there is none).
     CachedMessages { channel: Id, list: Option<Vec<Message>> },
+    WarmMessages { channel: Id, list: Vec<Message> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
@@ -363,6 +370,8 @@ pub enum Event {
     Profile { user: Id, guild: Option<Id>, result: Result<UserProfile, String> },
     /// A DM channel object to switch to.
     DmOpened(serde_json::Value),
+    /// The channel a jump to `msg` waited for.
+    ChannelFound { channel: serde_json::Value, msg: Id },
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
     /// Discord's list of detectable games was saved (how many games it has here).
     DetectablesSaved(Result<usize, String>),
@@ -381,6 +390,7 @@ pub enum Event {
     MessageChanged { channel: Id, msg: Id, deleted: bool, error: Option<String> },
     /// A search's answer: `filters` as asked (its page and order).
     Search { query: String, filters: discord::http::SearchQuery, result: Result<(u64, Vec<Message>), String> },
+    SearchedPlace { run: u64, place: Option<Id>, offset: u32, result: Result<(u64, Vec<Message>), String> },
     /// A page of recent mentions (`before`: the one asked before, None for the first).
     Mentions { before: Option<Id>, result: Result<Vec<Message>, String> },
     GuildProfile { guild: Id, result: Result<discord::model::GuildProfile, String> },
@@ -477,6 +487,18 @@ impl Emitter {
         move || {
             if let Some(ctx) = ctx.get() {
                 ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Puts a stream's pictures on the screen as they come.
+    fn picture_waker(&self, live: crate::live::Live) -> impl Fn(Option<&voice::VideoFrame>) + Send + Sync + 'static {
+        let ctx = self.ctx.clone();
+        move |frame| {
+            let Some(ctx) = ctx.get() else { return };
+            match frame {
+                Some(frame) => live.arrived(ctx, crate::golive::picture(frame, false), frame.seq),
+                None => ctx.request_repaint(),
             }
         }
     }
@@ -1233,6 +1255,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows)));
                 }
+            }
+            Command::FetchChannel { channel, msg } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    match http.channel(channel).await {
+                        Ok(v) => em.emit(Event::ChannelFound { channel: v, msg }),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &format!("{e:#}"))]))),
+                    }
+                });
             }
             Command::SubscribeGuild(guild) => {
                 if let Some(g) = &gateway {
@@ -2048,8 +2079,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let _ = g.send(GatewayCommand::Send(serde_json::json!({ "op": 22, "d": { "stream_key": key, "paused": paused } })));
                 }
             }
-            Command::GoLiveConnect { gen, cfg, source, quality, audio } => {
-                let (em2, wake) = (em.clone(), em.waker());
+            Command::GoLiveConnect { gen, cfg, source, quality, audio, live } => {
+                let (em2, wake) = (em.clone(), em.picture_waker(live));
                 match &call {
                     Some(c) => {
                         let h = c.start_stream(cfg, source, quality, audio, tokio::runtime::Handle::current(), wake, move |e| em2.emit(Event::Stream(gen, e)));
@@ -2058,8 +2089,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     None => em.emit(Event::Stream(gen, voice::StreamEvent::Disconnected { reason: Some("you're not connected to voice".into()) })),
                 }
             }
-            Command::WatchConnect { gen, cfg } => {
-                let (em2, wake) = (em.clone(), em.waker());
+            Command::WatchConnect { gen, cfg, live } => {
+                let (em2, wake) = (em.clone(), em.picture_waker(live));
                 match &call {
                     Some(c) => {
                         let h = c.watch_stream(cfg, tokio::runtime::Handle::current(), wake, move |e| em2.emit(Event::Stream(gen, e)));
@@ -2115,6 +2146,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let result = if dms { http.search_dms(&filters).await } else { http.search(guild, channel, &filters).await };
                     let result = result.map_err(|e| format!("{e:#}"));
                     em.emit(Event::Search { query, filters, result });
+                });
+            }
+            Command::SearchPlace { run, place, filters } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = match place {
+                        // (A server's search has no use for the channel.)
+                        Some(guild) => http.search(Some(guild), guild, &filters).await,
+                        None => http.search_dms(&filters).await,
+                    };
+                    em.emit(Event::SearchedPlace { run, place, offset: filters.offset, result: result.map_err(|e| format!("{e:#}")) });
                 });
             }
             Command::FetchMentions { before, guild, roles, everyone } => {
@@ -2203,6 +2245,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         Page::Around(m) => http.messages_around(channel, m, JUMP_PAGE as u8).await.and_then(|v| Ok(serde_json::from_value(v)?)),
                     };
                     em.emit(Event::Messages { channel, page, result: result.map_err(|e| format!("{e:#}")) });
+                });
+            }
+            Command::WarmMessages { account, channels } => {
+                let em = em.clone();
+                tokio::task::spawn_blocking(move || {
+                    for channel in channels {
+                        if let Some(mut list) = crate::cache::load_messages(account, channel) {
+                            list.drain(..list.len().saturating_sub(50));
+                            em.emit(Event::WarmMessages { channel, list });
+                        }
+                    }
                 });
             }
             Command::LoadCachedMessages { account, channel } => {
