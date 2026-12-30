@@ -669,6 +669,7 @@ mod tests {
                     }
                     println!("{screen} pictures from the screen, {alone} of the window alone");
                     drop(capture);
+                    assert!(shown.is_none() || screen + alone > 0, "nothing came from {}", window.application);
                 }
                 Err(error) => println!("not captured: {error}"),
             }

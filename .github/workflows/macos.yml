@@ -137,8 +137,18 @@ jobs:
           sleep 5
           cargo test --locked -p macvideo --lib -- --ignored --nocapture another_programs_sound
 
+      - name: Open two windows
+        # For the capture of single windows to have something to look at.
+        run: |
+          open -a TextEdit README.md
+          open -a Calculator
+          sleep 5
+
+      - name: Test the video code
+        run: cargo test --locked -p macvideo -- --nocapture
+
       - name: Test
-        run: cargo test --locked -p discord -p macvideo -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
 
   package:
     needs: build
