@@ -139,6 +139,16 @@ fn time(at: Duration) -> CMTime {
     CMTime { value: i64::try_from(at.as_micros()).unwrap_or(i64::MAX), timescale: 1_000_000, flags: CMTimeFlags(1), epoch: 0 }
 }
 
+/// The most bytes in any second, half more than the average, and in any tenth of one, twice
+/// it: a key frame then doesn't hold up the pictures after it. But one has to fit at all, or
+/// a slow stream would show nothing until the screen happens to be simple.
+fn bursts(bits: u32) -> (i32, i32) {
+    const KEY_FRAME: u64 = 40_000;
+    let bytes = |tenths: u64| (u64::from(bits) * tenths / 80).max(KEY_FRAME);
+    let cap = |bytes: u64| i32::try_from(bytes).unwrap_or(i32::MAX);
+    (cap(bytes(15)), cap(bytes(2)))
+}
+
 impl Encoder {
     /// `deliver` gets every picture given to [`Self::encode`] back, in order.
     pub fn new(config: Config, deliver: impl Fn(Result<Encoded, &'static str>) + Send + Sync + 'static) -> Result<Self, &'static str> {
@@ -197,10 +207,8 @@ impl Encoder {
         // SAFETY: immutable constants of the framework.
         let (average, limits) = unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
         let set = self.set(average, cf::int(i32::try_from(bits).unwrap_or(i32::MAX)).0);
-        // Bursts: at most half more than the average over any second, and twice it over any
-        // tenth, so that a key frame doesn't hold up the pictures after it. (In bytes.)
-        let bytes = |tenths: u64| cf::int(i32::try_from(u64::from(bits) * tenths / 80).unwrap_or(i32::MAX));
-        let (long, second, short, tenth) = (bytes(15), cf::float(1.0), bytes(2), cf::float(0.1));
+        let ((long, short), second, tenth) = (bursts(bits), cf::float(1.0), cf::float(0.1));
+        let (long, short) = (cf::int(long), cf::int(short));
         if !self.set(limits, cf::array(&[long.0, second.0, short.0, tenth.0]).0) {
             self.set(limits, cf::array(&[long.0, second.0]).0);
         }
@@ -352,6 +360,13 @@ mod tests {
         // A length past the end, or cut short.
         assert_eq!(start_codes(vec![0, 0, 0, 9, 0x65]), None);
         assert_eq!(start_codes(vec![0, 0]), None);
+    }
+
+    #[test]
+    fn a_key_frame_fits_into_a_slow_stream() {
+        assert_eq!(bursts(8_000_000), (1_500_000, 200_000));
+        assert_eq!(bursts(250_000), (46_875, 40_000));
+        assert_eq!(bursts(u32::MAX).0, 805_306_367);
     }
 
     /// A grey picture with a bright square that moves.

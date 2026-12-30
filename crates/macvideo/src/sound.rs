@@ -354,6 +354,21 @@ pub fn chosen() -> Option<Vec<String>> {
     CHOSEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The application whose window is streamed alone: only its sound goes along, unless others
+/// were chosen.
+static SHOWN: Mutex<Option<i32>> = Mutex::new(None);
+
+pub fn show(pid: Option<i32>) {
+    *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = pid;
+}
+
+fn wanted() -> Option<Vec<String>> {
+    chosen().or_else(|| {
+        let pid = (*SHOWN.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Some(vec![name(pid)?])
+    })
+}
+
 /// The choice as the driver takes it, for the processes that have it open. RustCord, and what
 /// works for it (a video's page), is never streamed.
 fn choice(there: &[i32], mine: impl Fn(i32) -> bool, chosen: Option<&[String]>, name: impl Fn(i32) -> Option<String>) -> String {
@@ -641,7 +656,7 @@ impl Tap {
     /// Tells the driver which of the processes there are streamed.
     fn settle(&mut self) {
         let me = std::process::id() as i32;
-        let choice = choice(&pids(who(self.ours)), |pid| pid == me || responsible(pid) == me, chosen().as_deref(), name);
+        let choice = choice(&pids(who(self.ours)), |pid| pid == me || responsible(pid) == me, wanted().as_deref(), name);
         if choice != self.choice && set_text(self.ours, CHOICE, &choice) {
             self.choice = choice;
         }

@@ -4222,7 +4222,7 @@
   "Voice disconnected: {r}": "Đã ngắt kết nối thoại: {r}",
   "Voice message recording stopped.": "Đã dừng thu Tin nhắn thoại.",
   "Voice needs a real account (this is the demo).": "Thoại cần tài khoản thật (đây là bản demo).",
-  "Voice reconnecting: the stream stopped.": "Đang kết nối lại thoại: luồng phát đã dừng.",
+  "Voice reconnecting: the stream comes back by itself.": "Đang kết nối lại thoại: luồng phát sẽ tự trở lại.",
   "Voice server": "Máy chủ thoại",
   "Volume: {n}%": "Âm lượng: {n}%",
   "Vote": "Bỏ phiếu",

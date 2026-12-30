@@ -32,11 +32,10 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 /// and decoder, so RustCord keeps it to a few).
 pub const MAX_WATCHING: usize = 4;
 /// The Go Live window lists windows (Applications) itself. On Linux the desktop's own picker
-/// chooses the window, so the window shows screens and that picker only; a Mac shares whole
-/// screens.
-const LISTS_WINDOWS: bool = cfg!(windows);
-/// The stream's sound can be limited to chosen applications (Linux, where it is captured one
-/// application at a time); elsewhere it is the shared window's own, or with a screen every
+/// chooses the window, so the window shows screens and that picker only.
+const LISTS_WINDOWS: bool = cfg!(any(windows, target_os = "macos"));
+/// The stream's sound can be limited to chosen applications (Linux and macOS, where it is
+/// captured one application at a time); elsewhere it is the shared window's own, or with a screen every
 /// application's but RustCord's.
 const PICKS_APPS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
@@ -105,7 +104,7 @@ const STREAM_STABLE: Duration = Duration::from_secs(60);
 /// something Discord won't change its mind about: a refused encryption or codec, malformed
 /// signaling). The reasons are the voice crate's.
 fn connection_lost(reason: &str) -> bool {
-    const LOST: [&str; 16] = [
+    const LOST: [&str; 23] = [
         "connection lost",
         "connection closed",
         // (Opening the next connection failed: the network is still away.)
@@ -123,6 +122,14 @@ fn connection_lost(reason: &str) -> bool {
         "retransmission failed",
         "reception report failed",
         "transport feedback failed",
+        // The call's keys got out of step: a new connection starts with new ones.
+        "DAVE H264 encryption failed",
+        "audio encryption failed",
+        "DAVE proposal validation failed",
+        "DAVE commit validation failed",
+        "DAVE welcome validation failed",
+        "DAVE group does not match",
+        "Unexpected DAVE encryption transition",
     ];
     LOST.iter().any(|r| reason.contains(r))
 }
@@ -158,6 +165,29 @@ impl GoLive {
             log::info!("go live: the game's new window is shared (stream {})", self.gen);
             self.source.id = id;
         }
+    }
+}
+
+/// The streams a call had when its connection was lost. They end with it, and start again
+/// once it is back.
+pub struct Interrupted {
+    channel: Id,
+    since: Instant,
+    own: Option<OwnShare>,
+    watched: Vec<Id>,
+    focused: Option<Id>,
+}
+
+/// Your own stream, as it was: its source, quality, whether it had sound, and whose.
+type OwnShare = (voice::ScreenSource, voice::StreamQuality, bool, Option<Vec<String>>);
+
+impl Interrupted {
+    /// Later than this nobody expects the screen to be shared again by itself.
+    const LONGEST: Duration = Duration::from_secs(90);
+
+    /// Whether it may still start again, with `call` the channel you're in or joining.
+    fn stands(&self, call: Option<Id>, now: Instant) -> bool {
+        call == Some(self.channel) && now.duration_since(self.since) < Self::LONGEST
     }
 }
 
@@ -273,6 +303,8 @@ pub struct GoLiveUi {
     /// Toggle Screen Share looks for the window of the game you're playing:
     /// the call it was pressed in (its `VoiceSession::gen`), and the answer.
     pub game_window: Option<(u64, std::sync::mpsc::Receiver<Option<voice::ScreenSource>>)>,
+    /// Streams that start again once the call is connected again.
+    pub interrupted: Option<Interrupted>,
     /// The call's "Show New Message Previews".
     pub message_previews: MessagePreviews,
     /// The pass (`cumulative_pass_nr`) in which the call last showed a stream you
@@ -1000,6 +1032,51 @@ impl RustCord {
         self.golive_ui.game_window = None;
     }
 
+    /// The call's connection was lost and is being opened again: its streams end, but come
+    /// back with it. Whether there are any.
+    pub fn interrupt_streams(&mut self, channel: Id) -> bool {
+        if self.go_live.is_none() && self.watching.is_empty() {
+            return false;
+        }
+        let own = self.go_live.as_ref().map(|g| {
+            let (source, quality, audio) = g.changing.clone().unwrap_or_else(|| (g.source.clone(), g.quality, g.audio));
+            (source, quality, audio, voice::stream_audio_choice())
+        });
+        let watched = self.watching.iter().map(|w| w.streamer).collect();
+        let interrupted = Interrupted { channel, since: Instant::now(), own, watched, focused: self.golive_ui.focused };
+        self.end_streams();
+        self.golive_ui.interrupted = Some(interrupted);
+        true
+    }
+
+    fn resume_streams(&mut self) {
+        let Some(interrupted) = &self.golive_ui.interrupted else { return };
+        if !interrupted.stands(self.voice.as_ref().map(|v| v.channel), Instant::now()) {
+            self.golive_ui.interrupted = None;
+            return;
+        }
+        if !self.voice.as_ref().is_some_and(|v| v.connected) {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        let Some(Interrupted { channel, own, watched, focused, .. }) = self.golive_ui.interrupted.take() else { return };
+        log::info!("streams: the call is back, starting them again");
+        // (Unless you started one meanwhile.)
+        if let Some((source, quality, audio, apps)) = own.filter(|_| self.go_live.is_none()) {
+            voice::set_stream_audio_apps(apps);
+            self.create_stream(source, quality, audio);
+        }
+        for streamer in watched {
+            // (Who stopped streaming meanwhile isn't asked for.)
+            if self.store.voice_flags_in(channel, streamer).streaming {
+                self.watch_stream_beside(streamer);
+            }
+        }
+        if self.watching.iter().any(|w| Some(w.streamer) == focused) {
+            self.focus_stream(focused);
+        }
+    }
+
     // ---- gateway ------------------------------------------------------------------
 
     /// STREAM_CREATE / STREAM_SERVER_UPDATE / STREAM_UPDATE / STREAM_DELETE.
@@ -1255,6 +1332,7 @@ impl RustCord {
             }
             self.toast(crate::i18n::tr("Couldn't connect to the stream. Try again."), true);
         }
+        self.resume_streams();
         // The call went away: so do its streams.
         if self.voice.is_none() && (self.go_live.is_some() || !self.watching.is_empty()) {
             self.end_streams();
@@ -2651,13 +2729,22 @@ mod tests {
         setup.up_since = Some(now);
         assert!(setup.reconnects("Discord stream heartbeat was not acknowledged", now + STREAM_STABLE));
         // The network is still away, or the way for the video went first.
-        for reason in ["Stream connection failed", "Could not connect stream UDP socket", "Voice UDP keepalive failed", "Stream RTCP send failed", "Stream retransmission failed"] {
+        for reason in ["Stream connection failed", "Could not connect stream UDP socket", "Voice UDP keepalive failed", "Stream RTCP send failed", "Stream retransmission failed", "Discord stream encryption change timed out", "DAVE commit validation failed"] {
             assert!(Setup::default().reconnects(reason, now), "{reason}");
         }
         // What is shared ended, or Discord refused the stream: no use trying again.
         for reason in ["Discord voice requires DAVE end-to-end encryption (4017)", "Discord voice: unknown encryption mode (4016)", "Discord did not negotiate encrypted stream media", "Stream DAVE external sender validation failed", "Required stream transport encryption is unavailable", "The selected screen or window stopped sharing", "Discord requested a stream encryption downgrade", "Unsupported stream DAVE version"] {
             assert!(!Setup::default().reconnects(reason, now), "{reason}");
         }
+    }
+
+    #[test]
+    fn streams_come_back_only_to_the_call_they_were_in() {
+        let start = Instant::now();
+        let interrupted = Interrupted { channel: Id(5), since: start, own: None, watched: vec![Id(9)], focused: None };
+        assert!(interrupted.stands(Some(Id(5)), start + Duration::from_secs(60)));
+        assert!(!interrupted.stands(Some(Id(5)), start + Duration::from_secs(91)));
+        assert!(!interrupted.stands(Some(Id(6)), start) && !interrupted.stands(None, start));
     }
 
     #[test]

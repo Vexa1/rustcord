@@ -4225,7 +4225,7 @@
   "Voice disconnected: {r}": "Puheyhteys katkesi: {r}",
   "Voice message recording stopped.": "Ääniviestin tallennus pysäytetty.",
   "Voice needs a real account (this is the demo).": "Puhe vaatii oikean tilin (tämä on demo).",
-  "Voice reconnecting: the stream stopped.": "Puheyhteys muodostetaan uudelleen: striimi pysähtyi.",
+  "Voice reconnecting: the stream comes back by itself.": "Puheyhteys muodostetaan uudelleen: striimi palaa itsestään.",
   "Voice server": "Puhepalvelin",
   "Volume: {n}%": "Äänenvoimakkuus: {n} %",
   "Vote": "Äänestä",

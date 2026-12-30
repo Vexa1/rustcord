@@ -15,18 +15,38 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    /// What both cover, if anything.
+    pub(crate) fn common(&self, other: &Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let width = (self.x + self.width).min(other.x + other.width) - x;
+        let height = (self.y + self.height).min(other.y + other.height) - y;
+        (width > 0.0 && height > 0.0).then_some(Self { x, y, width, height })
+    }
+
+    pub(crate) fn meets(&self, other: &Self) -> bool {
+        self.common(other).is_some()
+    }
+
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        self.common(other) == Some(*other)
+    }
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGGetActiveDisplayList(most: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayBounds(display: u32) -> Rect;
+    fn CGRectCreateDictionaryRepresentation(rect: Rect) -> Ref;
     fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
     fn CGDisplayModeGetPixelWidth(mode: Ref) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: Ref) -> usize;
@@ -78,8 +98,14 @@ pub fn display(id: u32) -> Option<Display> {
     (width > 1 && height > 1).then_some(Display { id, width, height })
 }
 
+/// Where a screen is among the others, in points.
+pub(crate) fn bounds(id: u32) -> Rect {
+    // SAFETY: a plain query.
+    unsafe { CGDisplayBounds(id) }
+}
+
 /// Whether RustCord may record the screen; if not, macOS asks (once).
-fn allowed() -> bool {
+pub(crate) fn allowed() -> bool {
     let ask = |name| {
         // SAFETY: both functions take nothing and return a C `bool`.
         symbol(name).map(|function| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn() -> bool>(function)() })
@@ -118,6 +144,8 @@ pub fn still(id: u32, width: usize, height: usize) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub display: u32,
+    /// Only this part of it.
+    pub part: Option<Rect>,
     /// The pictures' size: the screen is scaled into it.
     pub width: u32,
     pub height: u32,
@@ -145,7 +173,7 @@ impl Drop for Capture {
         // SAFETY: a stream that was started.
         unsafe { (self.stop)(self.stream.0) };
         // It may only be released once it says it has stopped.
-        if self.ended.recv_timeout(Duration::from_secs(2)).is_err() {
+        if self.ended.recv_timeout(Duration::from_millis(500)).is_err() {
             // (It never did: leaving it is safer than freeing what it still uses.)
             std::mem::forget(std::mem::replace(&mut self.stream, Owned(std::ptr::null())));
         }
@@ -175,13 +203,19 @@ impl Capture {
         // The most there may be: those shown, encoded and waiting are all in use at once,
         // and without a free one the capture skips a picture.
         let depth = cf::int(8);
+        // SAFETY: a new dictionary, owned here.
+        let part = config.part.map(|part| Owned(unsafe { CGRectCreateDictionaryRepresentation(part) }));
         let options = [
+            (constant(c"kCGDisplayStreamSourceRect"), part.as_ref().map(|part| part.0)),
             (constant(c"kCGDisplayStreamMinimumFrameTime"), Some(rate.0)),
             (constant(c"kCGDisplayStreamQueueDepth"), Some(depth.0)),
             (constant(c"kCGDisplayStreamShowCursor"), Some(cf::boolean(config.cursor))),
             (constant(c"kCGDisplayStreamPreserveAspectRatio"), Some(cf::boolean(true))),
             (constant(c"kCGDisplayStreamYCbCrMatrix"), constant(c"kCGDisplayStreamYCbCrMatrix_ITU_R_601_4")),
         ];
+        if config.part.is_some() && options[0].0.is_none() {
+            return Err(UNSUPPORTED);
+        }
         let options = cf::dictionary(&options.into_iter().filter_map(|(key, value)| key.zip(value)).collect::<Vec<_>>());
         let (over, ended) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -223,7 +257,7 @@ mod tests {
             assert_eq!(display(id), Some(Display { id, width, height }));
             println!("screen {id}: {width}x{height}, a still: {}", still(id, 320, 180).is_some());
             let (send, pictures) = mpsc::channel();
-            match Capture::start(Config { display: id, width: 1280, height: 720, fps: 60, cursor: true }, move |p| drop(send.send(p)), || {}) {
+            match Capture::start(Config { display: id, part: None, width: 1280, height: 720, fps: 60, cursor: true }, move |p| drop(send.send(p)), || {}) {
                 Ok(capture) => {
                     if let Ok(picture) = pictures.recv_timeout(Duration::from_secs(5)) {
                         assert_eq!((picture.width(), picture.height()), (1280, 720));

@@ -224,8 +224,10 @@ A copy from a package manager is updated by the package manager instead of by Ru
 ### 🍎 macOS (experimental)
 
 One app for Apple Silicon and Intel Macs, macOS 10.15 (Catalina) or newer. On 10.15 it doesn't
-update itself, and WebM videos open in the browser. A Mac shares whole screens. To share
-its sound too, press **Add Sound Device** in the Go Live window (or Settings → Voice & Video →
+update itself, and WebM videos open in the browser. The Go Live window's
+Applications tab shares one application's window, with that application's sound only, and never shows
+what is in front of it; Entire Screen shares everything. To share
+sound, press **Add Sound Device** in the Go Live window (or Settings → Voice & Video →
 Streaming) once: macOS lets no program listen to the others by itself, so RustCord brings a sound
 device of its own (`crates/stream-sound-driver`), and macOS asks for your password to add it.
 While you stream, RustCord passes the Mac's sound on to your speakers, leaves its own (the call)

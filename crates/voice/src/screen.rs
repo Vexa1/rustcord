@@ -38,7 +38,7 @@ mod camera_dshow;
 #[cfg(target_os = "windows")]
 #[path = "screen/capture_windows.rs"]
 mod capture;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
 #[cfg(target_os = "linux")]
@@ -74,7 +74,8 @@ pub(crate) enum Pick {}
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 const UNSUPPORTED: &str = "Screen sharing is available on Windows, Linux and macOS only";
-pub(crate) const MAX_RAW_BYTES: usize = 3840 * 2160 * 4;
+/// (A Mac's own screen can have 5K or 6K, and a window may fill it.)
+pub(crate) const MAX_RAW_BYTES: usize = if cfg!(target_os = "macos") { 6016 * 3384 * 4 } else { 3840 * 2160 * 4 };
 pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 1024 * 1024;
 /// Widest local preview handed to the application: sharp on a large tile, yet a quarter of
 /// a 1440p frame's pixels.
@@ -318,7 +319,7 @@ impl Settings {
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
 pub(crate) struct RawFrame {
     pub width: u32,
     pub height: u32,
@@ -876,6 +877,95 @@ fn on_beat(fps: u32, now: std::time::Instant, next: &mut std::time::Instant) -> 
     true
 }
 
+/// Notices a video encoder that takes pictures and gives none back.
+#[cfg(any(test, target_os = "macos"))]
+struct EncoderWatch {
+    answers: usize,
+    /// When the last answer came, and how many pictures it was given since.
+    since: std::time::Instant,
+    given: usize,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl EncoderWatch {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    fn new(now: std::time::Instant) -> Self {
+        Self { answers: 0, since: now, given: 0 }
+    }
+
+    fn gave(&mut self) {
+        self.given += 1;
+    }
+
+    /// Whether it is stuck, with `answers` so far and `full` if it takes no more pictures.
+    fn stuck(&mut self, answers: usize, full: bool, now: std::time::Instant) -> bool {
+        if answers != self.answers {
+            (self.answers, self.since, self.given) = (answers, now, 0);
+        }
+        // (It may hold two or three until the next one comes.)
+        (full || self.given >= 4) && now.duration_since(self.since) >= Self::PATIENCE
+    }
+}
+
+/// How often the video hardware failed lately. A new encoder nearly always works again (after
+/// the Mac slept, or the graphics card changed); the processor only takes over if none does.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+struct Failures {
+    last: Option<std::time::Instant>,
+    count: u32,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Failures {
+    /// One more: whether to give up on the video hardware.
+    fn again(&mut self, now: std::time::Instant) -> bool {
+        if self.last.is_none_or(|last| now.duration_since(last) > std::time::Duration::from_secs(20)) {
+            self.count = 0;
+        }
+        self.last = Some(now);
+        self.count += 1;
+        self.count >= 3
+    }
+}
+
+/// When to start a screen's capture anew because it brings nothing. A screen that stands
+/// still does that too, and nothing tells the two apart, so ever less often.
+#[cfg(any(test, target_os = "macos"))]
+struct Silence {
+    since: std::time::Instant,
+    wait: std::time::Duration,
+    fresh: u32,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Silence {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(40);
+
+    fn new(now: std::time::Instant) -> Self {
+        Self { since: now, wait: Self::FIRST, fresh: 0 }
+    }
+
+    fn picture(&mut self, now: std::time::Instant) {
+        self.since = now;
+        // (A new capture always starts with a picture or two.)
+        self.fresh += 1;
+        if self.fresh > 3 {
+            self.wait = Self::FIRST;
+        }
+    }
+
+    fn too_long(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.since) < self.wait {
+            return false;
+        }
+        *self = Self { since: now, wait: (self.wait * 2).min(Self::LONGEST), fresh: 0 };
+        true
+    }
+}
+
 /// The size to encode at so that `bit_rate` is enough for every picture at `settings`'
 /// rate. Discord holds a stream to what it lets the account send, often far below what
 /// the picked quality needs; the encoder would then leave out pictures, and 60 a second
@@ -1414,7 +1504,7 @@ fn encode_yuv(
     Ok((data, is_keyframe))
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Windows capture.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
 fn validate_frame(frame: &RawFrame) -> Result<(usize, usize), &'static str> {
     let row_bytes = (frame.width as usize)
         .checked_mul(4)
@@ -1495,6 +1585,52 @@ mod tests {
 
     fn quality(max_height: u32, fps: u32) -> crate::StreamQuality {
         crate::StreamQuality { max_height, fps }
+    }
+
+    #[test]
+    fn a_stuck_encoder_is_noticed_and_a_slow_one_left_alone() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = EncoderWatch::new(start);
+        // A still screen: a picture every half second, each pushing out an earlier one.
+        for step in 1..20 {
+            watch.gave();
+            assert!(!watch.stuck(step, false, at(step as u64 * 500)));
+        }
+        // It holds three and says nothing more; one more is all it takes.
+        watch.gave();
+        assert!(!watch.stuck(19, true, at(10_900)));
+        assert!(watch.stuck(19, true, at(11_100)));
+        // Nothing given for a long time isn't its fault.
+        assert!(!EncoderWatch::new(start).stuck(0, false, at(60_000)));
+
+        let mut failures = Failures::default();
+        assert!(!failures.again(at(0)) && !failures.again(at(5_000)) && failures.again(at(9_000)));
+        assert!(!failures.again(at(60_000)));
+    }
+
+    #[test]
+    fn a_silent_capture_is_started_again_ever_less_often() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut silence = Silence::new(start);
+        let mut again = Vec::new();
+        for second in 1..=120 {
+            let now = start + Duration::from_secs(second);
+            if silence.too_long(now) {
+                again.push(second);
+                // The new one's first picture, of the same still screen.
+                silence.picture(now);
+            }
+        }
+        assert_eq!(again, [5, 15, 35, 75, 115]);
+        // Things move again: soon after they stop, it is tried again.
+        for ms in 0..4 {
+            silence.picture(start + Duration::from_millis(130_000 + ms));
+        }
+        assert!(!silence.too_long(start + Duration::from_secs(134)));
+        assert!(silence.too_long(start + Duration::from_secs(136)));
     }
 
     #[test]

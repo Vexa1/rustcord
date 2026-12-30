@@ -4230,7 +4230,7 @@
   "Voice disconnected: {r}": "語音已中斷：{r}",
   "Voice message recording stopped.": "已停止錄製語音訊息。",
   "Voice needs a real account (this is the demo).": "語音需要真實帳號（此為示範）。",
-  "Voice reconnecting: the stream stopped.": "語音正在重新連接：串流已停止。",
+  "Voice reconnecting: the stream comes back by itself.": "語音正在重新連接：串流會自動恢復。",
   "Voice server": "語音伺服器",
   "Volume: {n}%": "音量：{n}%",
   "Vote": "投票",

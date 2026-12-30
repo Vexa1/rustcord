@@ -4067,7 +4067,7 @@
   "Voice disconnected: {r}": "Suara terputus: {r}",
   "Voice message recording stopped.": "Perekaman pesan suara dihentikan.",
   "Voice needs a real account (this is the demo).": "Suara memerlukan akun sungguhan (ini demo).",
-  "Voice reconnecting: the stream stopped.": "Suara menyambung ulang: stream berhenti.",
+  "Voice reconnecting: the stream comes back by itself.": "Suara menyambung ulang: stream akan kembali dengan sendirinya.",
   "Voice server": "Server suara",
   "Vote": "Pilih",
   "Votes": "Suara",

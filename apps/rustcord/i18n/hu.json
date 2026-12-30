@@ -4225,7 +4225,7 @@
   "Voice disconnected: {r}": "A hang megszakadt: {r}",
   "Voice message recording stopped.": "A hangüzenet-rögzítés leállt.",
   "Voice needs a real account (this is the demo).": "A hanghoz valódi fiók kell (ez a demó).",
-  "Voice reconnecting: the stream stopped.": "A hang újracsatlakozik: a közvetítés leállt.",
+  "Voice reconnecting: the stream comes back by itself.": "A hang újracsatlakozik: a közvetítés magától visszatér.",
   "Voice server": "Hangszerver",
   "Volume: {n}%": "Hangerő: {n}%",
   "Vote": "Szavazás",

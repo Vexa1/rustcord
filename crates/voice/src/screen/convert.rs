@@ -19,6 +19,7 @@ pub(crate) enum Chroma {
     /// NV12: one interleaved UV plane (Media Foundation input).
     Interleaved,
     /// I420: separate U then V planes (openh264 input).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Planar,
 }
 

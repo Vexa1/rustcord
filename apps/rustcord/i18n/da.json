@@ -4191,7 +4191,7 @@
   "Voice disconnected: {r}": "Tale afbrudt: {r}",
   "Voice message recording stopped.": "Optagelse af talebesked stoppet.",
   "Voice needs a real account (this is the demo).": "Tale kræver en rigtig konto (dette er demoen).",
-  "Voice reconnecting: the stream stopped.": "Tale genopretter forbindelse: streamen stoppede.",
+  "Voice reconnecting: the stream comes back by itself.": "Tale genopretter forbindelse: streamen kommer tilbage af sig selv.",
   "Voice server": "Taleserver",
   "Volume: {n}%": "Lydstyrke: {n} %",
   "Vote": "Stem",

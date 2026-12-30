@@ -4229,7 +4229,7 @@
   "Voice disconnected: {r}": "ตัดการเชื่อมต่อเสียง: {r}",
   "Voice message recording stopped.": "หยุดการบันทึกข้อความเสียงแล้ว",
   "Voice needs a real account (this is the demo).": "เสียงต้องใช้บัญชีจริง (นี่คือเดโม)",
-  "Voice reconnecting: the stream stopped.": "กำลังเชื่อมต่อเสียงอีกครั้ง: สตรีมหยุดแล้ว",
+  "Voice reconnecting: the stream comes back by itself.": "กำลังเชื่อมต่อเสียงอีกครั้ง: สตรีมจะกลับมาเอง",
   "Voice server": "เซิร์ฟเวอร์เสียง",
   "Volume: {n}%": "ระดับเสียง: {n}%",
   "Vote": "โหวต",

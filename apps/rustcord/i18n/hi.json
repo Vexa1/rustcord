@@ -4231,7 +4231,7 @@
   "Voice disconnected: {r}": "वॉयस डिस्कनेक्ट हुआ: {r}",
   "Voice message recording stopped.": "वॉयस मैसेज रिकॉर्डिंग बंद हो गई.",
   "Voice needs a real account (this is the demo).": "वॉयस के लिए असली अकाउंट चाहिए (यह डेमो है).",
-  "Voice reconnecting: the stream stopped.": "वॉयस दोबारा कनेक्ट हो रहा है: स्ट्रीम रुक गई.",
+  "Voice reconnecting: the stream comes back by itself.": "वॉयस दोबारा कनेक्ट हो रहा है: स्ट्रीम अपने आप वापस आ जाएगी.",
   "Voice server": "वॉयस सर्वर",
   "Volume: {n}%": "वॉल्यूम: {n}%",
   "Vote": "वोट",

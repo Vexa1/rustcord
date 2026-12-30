@@ -1810,8 +1810,6 @@ impl RustCord {
         }
         let wait = REJOIN_BACKOFF[v.attempt];
         v.attempt += 1;
-        let streaming = self.go_live.is_some() || !self.watching.is_empty();
-        let Some(v) = self.voice.as_mut() else { return };
         log::info!("voice: rejoin {} in {:?}: {why}", v.attempt, wait);
         // Stop the old call; its late events belong to an old generation.
         v.gen = next_gen();
@@ -1823,10 +1821,10 @@ impl RustCord {
         v.speaking.clear();
         v.rejoin = Some(Rejoin { due: Instant::now() + wait, left_at: None, departed: false, why });
         self.backend.send(Command::VoiceDisconnect);
-        // Streams ride on the call: they end with it (rejoin, then share again).
-        if streaming {
-            self.end_streams();
-            self.toast(crate::i18n::tr("Voice reconnecting: the stream stopped."), false);
+        // Streams ride on the call: they end with it, and start again once it is back.
+        let channel = v.channel;
+        if self.interrupt_streams(channel) {
+            self.toast(crate::i18n::tr("Voice reconnecting: the stream comes back by itself."), false);
         }
     }
 

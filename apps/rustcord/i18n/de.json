@@ -4205,7 +4205,7 @@
   "Voice disconnected: {r}": "Sprachchat getrennt: {r}",
   "Voice message recording stopped.": "Die Sprachnachrichtenaufnahme wurde abgebrochen.",
   "Voice needs a real account (this is the demo).": "Sprachchat braucht ein echtes Konto (das hier ist die Demo).",
-  "Voice reconnecting: the stream stopped.": "Sprachchat verbindet neu: Der Stream wurde beendet.",
+  "Voice reconnecting: the stream comes back by itself.": "Sprachchat verbindet neu: Der Stream kommt von selbst zurück.",
   "Voice server": "Sprachserver",
   "Volume: {n}%": "Lautstärke: {n} %",
   "Vote": "Abstimmen",

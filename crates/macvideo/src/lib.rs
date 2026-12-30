@@ -18,5 +18,6 @@ mod pixel;
 pub mod player;
 pub mod screen;
 pub mod sound;
+pub mod window;
 
 pub use pixel::{Layout, Matrix, PixelBuffer, Planes};

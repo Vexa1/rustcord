@@ -4233,7 +4233,7 @@
   "Voice disconnected: {r}": "음성 연결이 끊어졌어요: {r}",
   "Voice message recording stopped.": "음성 메시지 녹음이 중단되었어요.",
   "Voice needs a real account (this is the demo).": "음성 채널에는 실제 계정이 필요해요(지금은 데모예요).",
-  "Voice reconnecting: the stream stopped.": "음성 채널에 다시 연결하는 중: 스트림이 중지되었어요.",
+  "Voice reconnecting: the stream comes back by itself.": "음성 채널에 다시 연결하는 중: 스트림은 자동으로 다시 시작돼요.",
   "Voice server": "음성 서버",
   "Volume: {n}%": "볼륨: {n}%",
   "Vote": "투표하기",
