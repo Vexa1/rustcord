@@ -1645,7 +1645,14 @@ pub(crate) async fn run(
                                 }
                             }
                             // DAVE Execute Transition
-                            22 => dave.execute(transition(data)?)?,
+                            22 => {
+                                let id = transition(data)?;
+                                if dave.expects(id) || !dave.ready {
+                                    dave.execute(id)?;
+                                } else {
+                                    log::debug!("voice: transition {id} was already overtaken");
+                                }
+                            }
                             // DAVE Prepare Epoch
                             24 => {
                                 if number(data, "protocol_version")? != 1 {

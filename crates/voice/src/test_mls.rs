@@ -175,9 +175,18 @@ fn guild_three_party_join_remove_and_empty_room_fail_closed() {
     bob.proposals(&proposal).unwrap();
     let (commit, welcome) = Delivery::split(&result);
     alice.group_changed(29, &transition(&commit, 7)).unwrap();
+    let early = alice.session.encrypt_opus(b"not there yet").unwrap().into_owned();
+    assert_eq!(bob.session.decrypt(1, davey::MediaType::AUDIO, &early).unwrap(), b"not there yet");
     bob.group_changed(29, &transition(&commit, 7)).unwrap();
+    // Until everyone has the new keys, those who were there go on hearing each other,
+    // whether the commit has reached them yet or not.
+    assert!(alice.can_send());
+    let meanwhile = alice.session.encrypt_opus(b"while keys change").unwrap().into_owned();
+    assert_eq!(bob.session.decrypt(1, davey::MediaType::AUDIO, &meanwhile).unwrap(), b"while keys change");
     charlie.group_changed(30, &transition(&welcome, 7)).unwrap();
     assert!(alice.ready && bob.ready && !charlie.ready);
+    assert!(charlie.session.decrypt(1, davey::MediaType::AUDIO, &meanwhile).is_err());
+    assert!(alice.expects(7) && !alice.expects(6));
     for member in [&mut alice, &mut bob, &mut charlie] {
         member.execute(7).unwrap();
         assert_eq!(member.session.get_user_ids().unwrap().len(), 3);

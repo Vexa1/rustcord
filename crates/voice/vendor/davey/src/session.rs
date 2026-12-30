@@ -105,6 +105,8 @@ pub struct DaveSession {
 
 	privacy_code: String,
 	encryptor: Encryptor,
+	/// RustCord: the new epoch's key for sending, until its transition is executed.
+	next_key_ratchet: Option<HashRatchet>,
 	decryptors: HashMap<u64, Decryptor>,
 }
 
@@ -132,6 +134,7 @@ impl DaveSession {
 			is_ready: false,
 			privacy_code: String::new(),
 			encryptor: Encryptor::new(),
+			next_key_ratchet: None,
 			decryptors: HashMap::new(),
 		})
 	}
@@ -156,6 +159,7 @@ impl DaveSession {
 		self.credential_with_key = credential_with_key;
 		self.privacy_code.clear();
 		self.encryptor = Encryptor::new();
+		self.next_key_ratchet = None;
 		self.decryptors.clear();
 		self.is_ready = false;
 
@@ -757,8 +761,12 @@ impl DaveSession {
 
 		// Update encryptor
 		let user_id = self.user_id();
-		self.encryptor
-			.set_key_ratchet(self.get_key_ratchet(user_id)?);
+		// RustCord: what is sent keeps the previous epoch's key until everyone has the new
+		// one (see `use_next_key`); changing it here cut off whoever got the commit later.
+		self.next_key_ratchet = Some(self.get_key_ratchet(user_id)?);
+		if !self.encryptor.has_key() {
+			self.use_next_key();
+		}
 
 		// Update privacy code
 		let old_code = self.privacy_code.clone();
@@ -772,6 +780,13 @@ impl DaveSession {
 		self.is_ready = true;
 
 		Ok(())
+	}
+
+	/// RustCord: send with the current epoch's key from here on: its transition was executed.
+	pub fn use_next_key(&mut self) {
+		if let Some(ratchet) = self.next_key_ratchet.take() {
+			self.encryptor.set_key_ratchet(ratchet);
+		}
 	}
 
 	/// See [Sender Key Derivation](https://daveprotocol.com/#sender-key-derivation).
