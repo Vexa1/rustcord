@@ -1880,14 +1880,16 @@ mod tests {
             data: vec![0; 5120 * 1440 * 4],
         };
         assert!(validate_frame(&wide).is_ok());
-        // More pixels than 4K stays refused.
-        let big = RawFrame {
-            width: 5120,
-            height: 2160,
-            stride: 5120 * 4,
-            data: vec![0; 5120 * 2160 * 4],
+        // More pixels than 4K stays refused; on a Mac, whose own screens go up to 6K, more
+        // than those have.
+        let big = |width: u32, height: u32| RawFrame {
+            width,
+            height,
+            stride: width as usize * 4,
+            data: vec![0; width as usize * height as usize * 4],
         };
-        assert!(validate_frame(&big).is_err());
+        assert_eq!(validate_frame(&big(5120, 2880)).is_ok(), cfg!(target_os = "macos"));
+        assert!(validate_frame(&big(6144, 3456)).is_err());
         let source = SourceId::Display(1);
         let portrait = Settings::new(source, (1100, 3840), quality(1080, 30), false).unwrap();
         assert_eq!((portrait.width, portrait.height), (308, 1080));
