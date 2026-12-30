@@ -92,8 +92,9 @@ struct GlowWinitRunning<'app> {
 pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// RustCord: on macOS, a window that nothing of has been seen for this long (covered,
-/// minimized, on another desktop) gives its picture's memory back until it shows again: up to
-/// five times the window's size in pixels, most of what RustCord holds. (Not at once: going
+/// minimized, on another desktop) gives its picture's memory back until it shows again: one
+/// buffer of the window's size of the five there are on macOS 14, whose AppKit keeps the
+/// others whatever is asked of it. (Not at once: going
 /// back and forth between two windows would make it anew each time.)
 const COVERED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
