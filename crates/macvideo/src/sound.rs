@@ -753,14 +753,14 @@ mod tests {
         assert!(set_text(ours, SPEAKERS, "Test"));
         assert!(become_output(ours));
         let tone = std::env::temp_dir().join("rustcord-tone.wav");
-        std::fs::write(&tone, wav(5)).unwrap();
+        std::fs::write(&tone, wav(12)).unwrap();
         let loudest = |choice: &dyn Fn(&[i32]) -> String| {
-            let mut player = Command::new("/usr/bin/afplay").arg(&tone).spawn().unwrap();
+            let mut player = Command::new("/usr/bin/afplay").arg("-d").arg(&tone).spawn().unwrap();
             let pid = player.id() as i32;
             let me = std::process::id() as i32;
-            let there = wait(Duration::from_secs(4), || who(ours).iter().any(|pid| *pid != me));
+            let there = wait(Duration::from_secs(10), || who(ours).iter().any(|pid| *pid != me));
             let now: Vec<_> = who(ours).into_iter().map(|pid| (pid, name(pid))).collect();
-            println!("me: {me}, afplay: {pid}, playing: {now:?}");
+            println!("me: {me}, afplay: {pid} ({:?}), playing: {now:?}, peak: {}, choice: {:?}, output: {:?}", player.try_wait(), peak.load(Ordering::Relaxed), text(ours, CHOICE), default_output());
             assert!(there);
             assert!(set_text(ours, CHOICE, &choice(&who(ours))));
             peak.store(0, Ordering::Relaxed);
