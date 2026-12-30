@@ -17,7 +17,7 @@ pub const HISTORY_LEN: usize = 8;
 /// The most results shown.
 const MAX_RESULTS: usize = 60;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
     All,
     Users,
@@ -55,6 +55,69 @@ enum Row {
 pub struct Switcher {
     pub query: String,
     rows: Option<(String, Vec<Row>)>,
+    /// Everything there is to find, made ready at the first letter: each one
+    /// after that only compares, however many servers you're in.
+    index: Option<Index>,
+}
+
+/// One thing the switcher can find.
+struct Entry {
+    /// Its name and what is under it, as searched: lower case, no `#`.
+    name: Box<str>,
+    sub: std::rc::Rc<str>,
+    /// The searches it is in besides [`Mode::All`].
+    mode: Option<Mode>,
+    to: Found,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Found {
+    Channel(Id),
+    Friend(Id),
+    Guild(Id),
+}
+
+/// In Discord's order: DMs, friends, then each server and its channels.
+#[derive(Default)]
+struct Index {
+    entries: Vec<Entry>,
+    /// The last search and all it found (places in `entries`): what's typed
+    /// after it is only looked for among those.
+    last: Option<(Mode, String, Vec<u32>)>,
+}
+
+impl Index {
+    fn add(&mut self, name: &str, sub: std::rc::Rc<str>, mode: Option<Mode>, to: Found) {
+        self.entries.push(Entry { name: name.trim_start_matches('#').to_lowercase().into(), sub, mode, to });
+    }
+
+    /// The best [`MAX_RESULTS`] for `q` (lower case), best first.
+    fn search(&mut self, mode: Mode, q: &str) -> Vec<Found> {
+        let before = self.last.take().filter(|(m, asked, _)| *m == mode && q.contains(asked.as_str())).map(|(_, _, at)| at);
+        let mut ranked: [Vec<Found>; 3] = Default::default();
+        let mut all = Vec::new();
+        let mut look = |at: u32| {
+            let entry = &self.entries[at as usize];
+            if mode != Mode::All && entry.mode != Some(mode) {
+                return;
+            }
+            if let Some(rank) = score(&entry.name, &entry.sub, q) {
+                all.push(at);
+                let best = &mut ranked[rank as usize];
+                if best.len() < MAX_RESULTS {
+                    best.push(entry.to);
+                }
+            }
+        };
+        match before {
+            Some(places) => places.into_iter().for_each(&mut look),
+            None => (0..self.entries.len() as u32).for_each(&mut look),
+        }
+        self.last = Some((mode, q.to_string(), all));
+        let mut found = ranked.concat();
+        found.truncate(MAX_RESULTS);
+        found
+    }
 }
 
 fn mode_of(q: &str) -> (Mode, &str) {
@@ -68,26 +131,18 @@ fn mode_of(q: &str) -> (Mode, &str) {
 }
 
 /// Discord ranks names that start with what's typed above ones that only
-/// contain it.
-fn score(label: &str, sub: &str, q: &str) -> Option<u8> {
+/// contain it. (All in lower case.)
+fn score(name: &str, sub: &str, q: &str) -> Option<u8> {
     if q.is_empty() {
-        return Some(2);
-    }
-    let l = label.trim_start_matches('#').to_lowercase();
-    if l.starts_with(q) {
+        Some(2)
+    } else if name.starts_with(q) {
         Some(0)
-    } else if l.contains(q) {
+    } else if name.contains(q) {
         Some(1)
-    } else if sub.to_lowercase().contains(q) {
+    } else if sub.contains(q) {
         Some(2)
     } else {
         None
-    }
-}
-
-fn add(found: &mut Vec<(u8, Row)>, rank: Option<u8>, row: Row) {
-    if let Some(r) = rank {
-        found.push((r, row));
     }
 }
 
@@ -217,57 +272,57 @@ impl RustCord {
         rows
     }
 
-    /// What's typed, searched in `mode`.
-    fn switcher_search(&self, ctx: &egui::Context, mode: Mode, q: &str) -> Vec<Row> {
-        let mut found: Vec<(u8, Row)> = Vec::new();
-        if matches!(mode, Mode::All | Mode::Users) {
-            for id in self.store.dm_list().iter().copied() {
-                let Some(c) = self.store.channels.get(&id) else { continue };
-                if mode == Mode::Users && c.kind != channel_kind::DM {
-                    continue;
-                }
-                if let Some(row) = self.channel_row(ctx, id) {
-                    let Row::Item { label, sub, .. } = &row else { continue };
-                    let rank = score(label, sub, q);
-                    add(&mut found, rank, row);
-                }
+    /// Everything the switcher finds, by name.
+    fn switcher_index(&self) -> Index {
+        let mut index = Index::default();
+        let direct: std::rc::Rc<str> = crate::i18n::tr("Direct Message").to_lowercase().into();
+        let mut dm_with = std::collections::HashSet::new();
+        for id in self.store.dm_list().iter().copied() {
+            let Some(c) = self.store.channels.get(&id).filter(|c| !self.store.is_hidden(c)) else { continue };
+            let one = c.kind == channel_kind::DM;
+            if one {
+                dm_with.extend(c.recipients.first().map(|u| u.id));
             }
-            let dm_with: Vec<Id> = self.store.dm_list().iter().filter_map(|c| self.store.channels.get(c)).filter(|c| c.kind == channel_kind::DM).filter_map(|c| c.recipients.first().map(|u| u.id)).collect();
-            for r in self.store.relationships.values().filter(|r| r.kind == 1 && !dm_with.contains(&r.id)) {
-                if let Some(u) = self.store.users.get(&r.id) {
-                    let row = Row::Item { label: crate::streamer::name(u).into_owned(), sub: crate::streamer::username(u).into_owned(), avatar: Some(u.avatar_or_default(64)), look: Look::Avatar, to: Target::User(u.id) };
-                    add(&mut found, score(u.display_name(), &u.username, q), row);
-                }
+            index.add(&self.store.label(c), direct.clone(), one.then_some(Mode::Users), Found::Channel(id));
+        }
+        for r in self.store.relationships.values().filter(|r| r.kind == 1 && !dm_with.contains(&r.id)) {
+            if let Some(u) = self.store.users.get(&r.id) {
+                index.add(u.display_name(), u.username.to_lowercase().into(), Some(Mode::Users), Found::Friend(u.id));
             }
         }
         for gid in &self.store.guild_order {
             let Some(g) = self.store.guilds.get(gid) else { continue };
-            if matches!(mode, Mode::All | Mode::Servers) {
-                let row = Row::Item { label: g.guild.name.clone(), sub: crate::i18n::tr("Server").to_string(), avatar: g.guild.icon_url(64), look: Look::Avatar, to: Target::Guild(*gid) };
-                add(&mut found, score(&g.guild.name, "", q), row);
-            }
-            if mode == Mode::Servers || mode == Mode::Users {
-                continue;
-            }
+            index.add(&g.guild.name, "".into(), Some(Mode::Servers), Found::Guild(*gid));
+            let server: std::rc::Rc<str> = g.guild.name.to_lowercase().into();
             for row in self.store.channel_rows(*gid) {
                 let ChannelRow::Channel { id, name, kind, .. } = row else { continue };
-                let wanted = match mode {
-                    Mode::Voice => channel_kind::is_voice(kind),
-                    _ => channel_kind::is_text(kind),
-                };
-                if !wanted {
-                    continue;
-                }
-                let Some(rank) = score(&name, &g.guild.name, q) else { continue };
+                let (text, voice) = (channel_kind::is_text(kind), channel_kind::is_voice(kind));
                 // (Not a channel ShowHiddenChannels lists locked.)
-                if let Some(row) = self.channel_row(ctx, id) {
-                    found.push((rank, row));
+                if (text || voice) && self.store.channels.get(&id).is_some_and(|c| !self.store.is_hidden(c)) {
+                    index.add(&name, server.clone(), Some(if voice { Mode::Voice } else { Mode::Text }), Found::Channel(id));
                 }
             }
         }
-        // Stable: within a rank, Discord's order of DMs, friends, servers.
-        found.sort_by_key(|(r, _)| *r);
-        found.truncate(MAX_RESULTS);
+        index
+    }
+
+    fn found_row(&self, ctx: &egui::Context, found: Found) -> Option<Row> {
+        match found {
+            Found::Channel(id) => self.channel_row(ctx, id),
+            Found::Friend(id) => {
+                let u = self.store.users.get(&id)?;
+                Some(Row::Item { label: crate::streamer::name(u).into_owned(), sub: crate::streamer::username(u).into_owned(), avatar: Some(u.avatar_or_default(64)), look: Look::Avatar, to: Target::User(id) })
+            }
+            Found::Guild(id) => {
+                let g = &self.store.guilds.get(&id)?.guild;
+                Some(Row::Item { label: g.name.clone(), sub: crate::i18n::tr("Server").to_string(), avatar: g.icon_url(64), look: Look::Avatar, to: Target::Guild(id) })
+            }
+        }
+    }
+
+    /// What's typed, searched in `mode`.
+    fn switcher_search(&self, ctx: &egui::Context, index: &mut Index, mode: Mode, q: &str) -> Vec<Row> {
+        let found = index.search(mode, q);
         let mut rows: Vec<Row> = Vec::with_capacity(found.len() + 1);
         let header = match mode {
             Mode::All => None,
@@ -280,7 +335,7 @@ impl RustCord {
             Mode::Servers => Some(crate::i18n::tr("Searching Servers").to_string()),
         };
         rows.extend(header.map(Row::Header));
-        rows.extend(found.into_iter().map(|(_, r)| r));
+        rows.extend(found.into_iter().filter_map(|f| self.found_row(ctx, f)));
         rows
     }
 
@@ -295,7 +350,8 @@ impl RustCord {
                 if mode == Mode::All && rest.is_empty() {
                     self.switcher_suggestions(ctx)
                 } else {
-                    self.switcher_search(ctx, mode, rest.trim())
+                    let index = sw.index.get_or_insert_with(|| self.switcher_index());
+                    self.switcher_search(ctx, index, mode, rest.trim())
                 }
             }
         };
@@ -430,9 +486,38 @@ mod tests {
         assert!(mode_of("!lounge") == (Mode::Voice, "lounge"));
         assert!(mode_of("*rust") == (Mode::Servers, "rust"));
         assert!(mode_of("general") == (Mode::All, "general"));
-        assert_eq!(score("#general", "S", "gen"), Some(0));
-        assert_eq!(score("off-general", "S", "gen"), Some(1));
-        assert_eq!(score("lobby", "General Server", "gen"), Some(2));
-        assert_eq!(score("lobby", "S", "gen"), None);
+        assert_eq!(score("general", "s", "gen"), Some(0));
+        assert_eq!(score("off-general", "s", "gen"), Some(1));
+        assert_eq!(score("lobby", "general server", "gen"), Some(2));
+        assert_eq!(score("lobby", "s", "gen"), None);
+    }
+
+    #[test]
+    fn typing_on_finds_what_a_new_search_does_and_at_once() {
+        // (200 servers of 100 channels.)
+        let mut index = Index::default();
+        for g in 0..200u64 {
+            index.add(&format!("Server {g}"), "".into(), Some(Mode::Servers), Found::Guild(Id(g)));
+            let server: std::rc::Rc<str> = format!("server {g}").into();
+            for c in 0..100 {
+                let id = 1000 + g * 100 + c;
+                index.add(&format!("#Room-{}", id * 7919 % 100_003), server.clone(), Some(Mode::Text), Found::Channel(Id(id)));
+            }
+        }
+        let fresh = |index: &mut Index, mode, q: &str| {
+            index.last = None;
+            index.search(mode, q)
+        };
+        let started = std::time::Instant::now();
+        let typed: Vec<_> = ["r", "ro", "room", "room-4", "room-42"].iter().map(|q| index.search(Mode::All, q)).collect();
+        let took = started.elapsed();
+        assert_eq!(typed[4], fresh(&mut index, Mode::All, "room-42"));
+        assert!(!typed[4].is_empty() && typed[4].len() <= MAX_RESULTS);
+        // Deleting a letter, or another mode, looks through everything again.
+        assert_eq!(index.search(Mode::All, "room-4"), typed[3]);
+        assert_eq!(index.search(Mode::Servers, "server 19").len(), 11);
+        assert_eq!(index.search(Mode::Text, "server 19").len(), MAX_RESULTS);
+        assert_eq!(index.search(Mode::Users, "room"), []);
+        assert!(took.as_millis() < 500, "{took:?} for five letters");
     }
 }
