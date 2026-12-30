@@ -87,7 +87,7 @@ struct GlowWinitRunning<'app> {
 
     /// RustCord: since when each window is (or isn't) in full screen against what winit was
     /// told (see [`follow_fullscreen`]).
-    astray: ViewportIdMap<Instant>,
+    astray: ViewportIdMap<Astray>,
 
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
@@ -114,6 +114,14 @@ const SETTLING: std::time::Duration = std::time::Duration::from_millis(1800);
 /// RustCord: and there is a frame at least this often meanwhile.
 const SETTLING_FRAMES: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// RustCord: a window whose full screen isn't as winit was told (see [`follow_fullscreen`]).
+struct Astray {
+    since: Instant,
+    /// When that was last looked at.
+    seen: Instant,
+    wanted: bool,
+}
+
 /// RustCord: winit answers a change of full screen that was asked for in the middle of
 /// another by toggling again as soon as that one is over, which AppKit ignores at that
 /// moment: the window stayed in full screen for good while winit, and so the app, took it for
@@ -121,7 +129,7 @@ const SETTLING_FRAMES: std::time::Duration = std::time::Duration::from_millis(10
 /// takes, the window is toggled once more.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn follow_fullscreen(window: &Window, id: ViewportId, astray: &mut ViewportIdMap<Instant>) -> bool {
+fn follow_fullscreen(window: &Window, id: ViewportId, astray: &mut ViewportIdMap<Astray>) -> bool {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     const LONGEST_CHANGE: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -142,7 +150,15 @@ fn follow_fullscreen(window: &Window, id: ViewportId, astray: &mut ViewportIdMap
             astray.remove(&id);
             return true;
         }
-        if astray.entry(id).or_insert_with(Instant::now).elapsed() >= LONGEST_CHANGE {
+        // (Looked at every [`SETTLING_FRAMES`] while it lasts: after a pause, or when something
+        // else is wanted by now, it is another change, with its own time.)
+        let now = Instant::now();
+        let this = astray.entry(id).or_insert(Astray { since: now, seen: now, wanted });
+        if this.wanted != wanted || now.duration_since(this.seen) > SETTLING_FRAMES * 5 {
+            *this = Astray { since: now, seen: now, wanted };
+        }
+        this.seen = now;
+        if now.duration_since(this.since) >= LONGEST_CHANGE {
             astray.remove(&id);
             log::info!("the window's full screen is not as asked for ({wanted}): toggled again");
             let nil: *mut AnyObject = std::ptr::null_mut();

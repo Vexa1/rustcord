@@ -995,6 +995,43 @@ fn local_day(ts: &str) -> Option<chrono::NaiveDate> {
     chrono::DateTime::parse_from_rfc3339(ts).ok().and_then(|d| crate::dates::local_date(d.timestamp()))
 }
 
+/// The local day of one message after the other, without taking each one's time apart: the
+/// next is nearly always on the same day, and a chat asks for all of them every frame.
+#[derive(Default)]
+struct Days {
+    day: Option<chrono::NaiveDate>,
+    /// The first moment and the one after the last of `day`, as Discord writes them.
+    span: Option<(String, String)>,
+}
+
+impl Days {
+    /// Only times written like this compare as text.
+    const UTC: &str = "+00:00";
+
+    fn of(&mut self, ts: &str) -> Option<chrono::NaiveDate> {
+        if ts.ends_with(Self::UTC) && self.span.as_ref().is_some_and(|(from, to)| *from.as_str() <= *ts && *ts < *to.as_str()) {
+            return self.day;
+        }
+        self.day = local_day(ts);
+        self.span = self.day.and_then(|day| {
+            let at = chrono::DateTime::parse_from_rfc3339(ts).ok()?.timestamp();
+            // (Searched for: a day has 23 or 25 hours when the clocks change.)
+            let (mut low, mut high) = (at - 86_400, at + 86_400);
+            for (edge, first) in [(&mut low, true), (&mut high, false)] {
+                let (mut inside, mut outside) = (at, *edge);
+                while (inside - outside).abs() > 1 {
+                    let middle = (inside + outside).div_euclid(2);
+                    if crate::dates::local_date(middle) == Some(day) { inside = middle } else { outside = middle }
+                }
+                *edge = if first { inside } else { outside };
+            }
+            let write = |unix: i64| chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string());
+            Some((write(low)?, write(high)?))
+        });
+        self.day
+    }
+}
+
 /// What an image attachment shows at most `max_w` wide, and at what size:
 /// a right-sized copy from Discord's media proxy, a GIF's original file (so
 /// it plays), or the bytes of one being sent.
@@ -3373,6 +3410,7 @@ impl RustCord {
                 // The previous row's day, so each row's time is parsed and
                 // moved to local time once a frame, not twice.
                 let mut prev_day: Option<Option<chrono::NaiveDate>> = None;
+                let mut days = Days::default();
                 // Rows start on whole points from the top of the list and take whole
                 // points, so a row lays out the same at every scroll position and the
                 // list's height never depends on where it is scrolled to. Pinned to the
@@ -3394,7 +3432,7 @@ impl RustCord {
                         continue;
                     }
                     let toolbar = post && m.id == ch && gone_look.is_none();
-                    let day = local_day(&m.timestamp);
+                    let day = days.of(&m.timestamp);
                     let mut new_day = prev_day != Some(day);
                     let mut unread_here = marker == Some(m.id);
                     // A run from someone you blocked or ignored: one row, the
@@ -8588,6 +8626,18 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_of_messages_gets_the_days_each_would_alone() {
+        let mut days = super::Days::default();
+        // Every 11 minutes over a year, with the clock changes in it, then back again.
+        let times: Vec<String> = (0..48_000).map(|i| chrono::DateTime::from_timestamp(1_790_000_000 + i * 660, 123_000_000).unwrap().format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()).collect();
+        for ts in times.iter().chain(times.iter().rev().step_by(500)) {
+            assert_eq!(days.of(ts), super::local_day(ts), "{ts}");
+        }
+        assert_eq!(days.of("nonsense"), None);
+        assert_eq!(days.of("2026-10-01T23:30:00-05:00"), super::local_day("2026-10-01T23:30:00-05:00"));
+    }
 
     #[test]
     fn compact_rows_keep_their_text_inside_a_narrow_panel() {
