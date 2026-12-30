@@ -366,22 +366,27 @@ pub(crate) fn sources() -> Result<Vec<NativeSource>, &'static str> {
     Err(UNSUPPORTED)
 }
 
-/// The other applications playing sound now, by name (Linux and Windows; elsewhere empty).
+/// The other applications playing sound now, by name (macOS: also the others that
+/// are open).
 pub(crate) fn audio_apps() -> Vec<String> {
     #[cfg(target_os = "linux")]
     return audio_linux::playing();
     #[cfg(target_os = "windows")]
     return capture::playing_apps();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    return macvideo::sound::applications();
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     Vec::new()
 }
 
-/// Share only these applications' sound (`None`: every other application). Linux only; a
-/// running share follows at once.
+/// Share only these applications' sound (`None`: every other application). Linux and
+/// macOS; a running share follows at once.
 pub(crate) fn set_audio_apps(apps: Option<Vec<String>>) {
     #[cfg(target_os = "linux")]
     audio_linux::set_choice(apps);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    macvideo::sound::choose(apps);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = apps;
 }
 
@@ -389,7 +394,9 @@ pub(crate) fn set_audio_apps(apps: Option<Vec<String>>) {
 pub(crate) fn chosen_audio_apps() -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
     return audio_linux::choice();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return macvideo::sound::chosen();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
 }
 

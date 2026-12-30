@@ -66,7 +66,13 @@ pub struct Devices(VecIntoIter<AudioDeviceID>);
 
 impl Devices {
     pub fn new() -> Result<Self, Error> {
-        let devices = unsafe { audio_devices() }?;
+        let mut devices = unsafe { audio_devices() }?;
+        // RustCord: its own sound device, and what it joins with the speakers, aren't the
+        // user's to choose.
+        devices.retain(|id| {
+            let device = Device { audio_device_id: *id, is_default_output: false };
+            !device.id().is_ok_and(|id| id.id().starts_with(STREAM_SOUND_UID))
+        });
         Ok(Self(devices.into_iter()))
     }
 }
@@ -112,15 +118,15 @@ pub fn default_input_device() -> Option<Device> {
     Some(device)
 }
 
-/// RustCord: the device its Go Live makes to hear the Mac's sound (`macvideo::sound`): what is
-/// played there goes to the speakers and to the stream.
+/// RustCord: its own sound device (`crates/stream-sound-driver`), the Mac's output while a
+/// stream has sound: what is played there goes to the speakers and to the stream.
 const STREAM_SOUND_UID: &str = "dev.RustCord.StreamSound";
 
 /// RustCord: the speakers behind [`STREAM_SOUND_UID`].
 fn speakers_behind(device: &Device) -> Option<Device> {
-    const MAIN_SUB_DEVICE: u32 = u32::from_be_bytes(*b"amst");
+    const SPEAKERS: u32 = u32::from_be_bytes(*b"rcsp");
     let address = AudioObjectPropertyAddress {
-        mSelector: MAIN_SUB_DEVICE,
+        mSelector: SPEAKERS,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain,
     };

@@ -119,6 +119,12 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // The small second RustCord beside a stream with sound: it only waits.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).is_some_and(|a| a == macvideo::sound::WATCH) {
+        macvideo::sound::watch();
+        return Ok(());
+    }
     // Before anything (the log, the saved accounts) is written there.
     cache::make_folders_private();
     #[cfg(target_os = "linux")]

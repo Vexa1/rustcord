@@ -844,9 +844,14 @@ pub fn stream_audio_apps() -> Vec<String> {
 
 /// Share only these applications' sound, by the names [`stream_audio_apps`] gives (`None`:
 /// every application but RustCord, also those that start playing later). A running share
-/// follows at once, and later ones use it until it is changed. Linux only.
+/// follows at once, and later ones use it until it is changed. Linux and macOS.
 pub fn set_stream_audio_apps(apps: Option<Vec<String>>) {
     screen::set_audio_apps(apps);
+}
+
+/// How loud your stream's sound goes out: 1.0 as it is, 0.0 silent, up to 2.0. At once.
+pub fn set_stream_audio_volume(volume: f32) {
+    stream::set_stream_audio_volume(volume);
 }
 
 /// Whether the application's window is the one in front: while it isn't, your own stream's

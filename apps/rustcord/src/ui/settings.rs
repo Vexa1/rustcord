@@ -4380,6 +4380,24 @@ impl RustCord {
             self.voice_ui.prefs.hide_stream_info = !on;
             self.voice_ui.changed();
         }
+        ui.add_space(8.0);
+        field_label(ui, t, "Stream Volume");
+        let width = ui.available_width().min(420.0);
+        let r = volume_slider(ui, t, &mut self.voice_ui.prefs.stream_audio_volume, 200.0, width);
+        if r.changed() {
+            self.voice_ui.apply();
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            self.voice_ui.changed();
+        }
+        note(ui, t, "How loud the sound of your own stream is for everyone who watches it.");
+        #[cfg(target_os = "macos")]
+        {
+            field_label(ui, t, "Stream Sound");
+            self.voice_ui.stream_sound.show(ui, t, true);
+            ui.add_space(6.0);
+            note(ui, t, "Which applications are heard: Options → Stream Audio in the Go Live window, also while you're live.");
+        }
         #[cfg(windows)]
         if let Some(on) = toggle_row(
             ui,

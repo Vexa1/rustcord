@@ -1,0 +1,14 @@
+[package]
+name = "stream-sound-driver"
+description = "RustCord's own sound device on macOS, for the sound of streams (see src/lib.rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# A library macOS's sound server loads, not one Rust links: RustCord.app carries it as
+# "RustCord Sound.driver". No dependencies: it runs inside a system process.
+# Off macOS it holds only what it does with the sound, for its tests.
+[lib]
+crate-type = ["cdylib"]

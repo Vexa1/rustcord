@@ -225,10 +225,12 @@ A copy from a package manager is updated by the package manager instead of by Ru
 
 One app for Apple Silicon and Intel Macs, macOS 10.15 (Catalina) or newer. On 10.15 it doesn't
 update itself, and WebM videos open in the browser. A Mac shares whole screens. To share
-its sound too, install [BlackHole 2ch](https://existential.audio/blackhole/) once: macOS lets no
-program listen to the others by itself. While you stream, RustCord sends the Mac's sound to your
-speakers and to BlackHole, leaves its own sound (the call) out, and puts everything back
-afterwards. The volume keys don't work meanwhile, as with any macOS multi-output device.
+its sound too, press **Add Sound Device** in the Go Live window (or Settings → Voice & Video →
+Streaming) once: macOS lets no program listen to the others by itself, so RustCord brings a sound
+device of its own (`crates/stream-sound-driver`), and macOS asks for your password to add it.
+While you stream, RustCord passes the Mac's sound on to your speakers, leaves its own (the call)
+out of the stream, and puts everything back afterwards. Options → Stream Audio picks the
+applications that are heard, Stream Volume how loud, and the same page removes the device again.
 
 #### Step 1 — Install RustCord
 

@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper --target x86_64-apple-darwin
+        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper -p stream-sound-driver --target x86_64-apple-darwin
 
       - name: Check the program against Catalina
         run: sh packaging/macos/check-catalina.sh target/x86_64-apple-darwin/release/rustcord
@@ -94,4 +94,17 @@ jobs:
 
       - name: Test the rest
         if: always()
-        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p rustcord -p egui-winit -p egui_glow -p eframe
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p rustcord -p egui-winit -p egui_glow -p eframe
+
+      - name: Test the sound device
+        # Put where macOS's sound server looks for it, as RustCord does when asked to.
+        run: |
+          cargo build --locked -p stream-sound-driver
+          driver="/Library/Audio/Plug-Ins/HAL/RustCord Sound.driver"
+          sudo mkdir -p "$driver/Contents/MacOS"
+          sudo cp crates/stream-sound-driver/Info.plist "$driver/Contents/"
+          sudo cp target/debug/libstream_sound_driver.dylib "$driver/Contents/MacOS/stream_sound_driver"
+          sudo codesign --force --sign - "$driver"
+          sudo killall coreaudiod
+          sleep 5
+          cargo test --locked -p macvideo --lib -- --ignored --nocapture another_programs_sound

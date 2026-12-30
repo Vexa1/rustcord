@@ -403,6 +403,8 @@ pub struct VoicePrefs {
     pub hide_stream_info: bool,
     /// Soundboard Volume (0–100 %): how loud sounds play for you.
     pub soundboard_volume: f32,
+    /// How loud your own stream's sound is for its viewers (percent, up to 200).
+    pub stream_audio_volume: f32,
     /// How often you played each sound (the picker's "Frequently Used").
     pub sound_uses: std::collections::HashMap<u64, u32>,
     /// Input mode: Push to Talk (send only while `ptt_key` is held) instead of
@@ -506,6 +508,7 @@ impl Default for VoicePrefs {
             skip_hide_own_video_alert: false,
             hide_stream_info: false,
             soundboard_volume: 100.0,
+            stream_audio_volume: 100.0,
             sound_uses: Default::default(),
             push_to_talk: false,
             ptt_key: 0,
@@ -713,6 +716,8 @@ pub struct VoiceUi {
     /// Discord's "Are you sure?" before hiding your own camera, while it's up:
     /// whether its "Don't ask again" is ticked.
     pub hide_own_video_alert: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub stream_sound: crate::ui::stream_sound::StreamSound,
 }
 
 impl VoiceUi {
@@ -723,7 +728,12 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let ui = Self {
+            #[cfg(target_os = "macos")]
+            stream_sound: Default::default(),
+            prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0,
+            hide_own_video_alert: None,
+        };
         ui.apply();
         ui
     }
@@ -733,6 +743,7 @@ impl VoiceUi {
         voice::set_audio_settings(&self.prefs.audio());
         voice::set_video_hardware_acceleration(self.prefs.video_hardware_acceleration);
         voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
+        voice::set_stream_audio_volume(self.prefs.stream_audio_volume / 100.0);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
         crate::hotkey::set_push_to_talk((self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key));
         let toggle = |which| self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which));
@@ -2429,7 +2440,7 @@ mod tests {
 
     #[test]
     fn the_default_device_row_names_the_device_like_discord() {
-        let mut ui = VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let mut ui = VoiceUi { #[cfg(target_os = "macos")] stream_sound: Default::default(), prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
         let word = system_default_name();
         assert_eq!(ui.device_subtitle(true), word);
         let mic = voice::AudioDevice { id: "mic".into(), name: "Микрофон (HK2)".into() };

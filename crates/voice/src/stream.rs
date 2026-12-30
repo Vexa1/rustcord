@@ -32,7 +32,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::SyncSender,
     },
     time::Duration,
@@ -190,6 +190,7 @@ impl StreamAudio {
             self.clear();
             self.epoch = epoch;
         }
+        let volume = f32::from_bits(STREAM_AUDIO_VOLUME.load(Ordering::Relaxed));
         // Snapshot the queue length: a busy capture producer cannot starve signaling.
         for _ in 0..source.len().min(source.max_capacity()) {
             let Ok(chunk) = source.try_recv() else { break };
@@ -209,10 +210,17 @@ impl StreamAudio {
             let excess = (self.pending.len() + chunk.len()).saturating_sub(STREAM_AUDIO_PENDING);
             self.pending.drain(..excess);
             self.pending
-                .extend(chunk.iter().map(|sample| sample.clamp(-1.0, 1.0)));
+                .extend(chunk.iter().map(|sample| (sample * volume).clamp(-1.0, 1.0)));
         }
         self.frame()
     }
+}
+
+/// How loud your stream's sound goes out (`f32`, 1.0 unchanged).
+static STREAM_AUDIO_VOLUME: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub(crate) fn set_stream_audio_volume(volume: f32) {
+    STREAM_AUDIO_VOLUME.store(volume.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
 }
 
 fn soundshare_announcement(audio: &mut Option<StreamAudio>, ssrc: u32) -> Option<Value> {

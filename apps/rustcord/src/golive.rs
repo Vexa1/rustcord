@@ -38,7 +38,7 @@ const LISTS_WINDOWS: bool = cfg!(windows);
 /// The stream's sound can be limited to chosen applications (Linux, where it is captured one
 /// application at a time); elsewhere it is the shared window's own, or with a screen every
 /// application's but RustCord's.
-const PICKS_APPS: bool = cfg!(target_os = "linux");
+const PICKS_APPS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// Stream generations (events of a stopped stream are ignored).
 fn next_gen() -> u64 {
@@ -376,16 +376,13 @@ pub struct SharePicker {
     options: Option<(u64, Option<(OptionsSub, f32)>)>,
     /// Linux: the other applications playing sound, listed when Stream Audio first opens.
     playing: Playing,
-    /// Linux: the applications whose sound the stream shares (`None`: all of them), as
+    /// Linux and macOS: the applications whose sound the stream shares (`None`: all of them), as
     /// `voice::set_stream_audio_apps` was last told.
     audio_apps: Option<Vec<String>>,
-    /// The virtual cable the Mac's sound is shared through is installed.
-    #[cfg(target_os = "macos")]
-    cable: bool,
     opened: u64,
 }
 
-/// Custom's submenus in the Options menu, and Stream Audio's (Linux).
+/// Custom's submenus in the Options menu, and Stream Audio's (Linux and macOS).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OptionsSub {
     Resolution,
@@ -631,8 +628,6 @@ impl RustCord {
             options: None,
             playing: Playing::Unlisted,
             audio_apps: voice::stream_audio_choice(),
-            #[cfg(target_os = "macos")]
-            cable: macvideo::sound::cable().is_some(),
             opened: self.ctx.cumulative_pass_nr(),
         });
     }
@@ -2027,16 +2022,15 @@ impl RustCord {
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
                             };
                             #[cfg(target_os = "macos")]
-                            if !pk.cable && !mute {
+                            if !mute && !self.voice_ui.stream_sound.ready() {
                                 ui.horizontal(|ui| {
                                     ui.add_space(24.0);
                                     ui.vertical(|ui| {
                                         ui.set_max_width(width - 48.0);
-                                        ui.label(RichText::new(crate::i18n::tr("To share your Mac's sound too, install BlackHole 2ch once (free) and restart your Mac. RustCord does the rest, and leaves its own sound out.")).size(13.0).color(t.text_muted));
-                                        ui.hyperlink_to(crate::i18n::tr("Get BlackHole"), "https://existential.audio/blackhole/");
+                                        self.voice_ui.stream_sound.show(ui, &t, false);
                                     });
                                 });
-                                ui.add_space(12.0);
+                                ui.add_space(16.0);
                             }
                             match &pk.sources {
                                 None => {
@@ -2255,7 +2249,12 @@ impl RustCord {
                                     }
                                 }
                             }
-                            OptionsSub::Apps => apps_choice = stream_audio_menu(ui, &t, &pk.playing, pk.audio_apps.as_deref()),
+                            OptionsSub::Apps => {
+                                // (A Mac lists what is open too: that can be a lot.)
+                                crate::ui::scroll::vertical().id_salt("share_apps").max_height(360.0).show(ui, |ui| {
+                                    apps_choice = stream_audio_menu(ui, &t, &pk.playing, pk.audio_apps.as_deref());
+                                });
+                            }
                         }
                     });
                 });

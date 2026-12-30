@@ -73,6 +73,8 @@ pub mod inbox;
 pub use guild_badge::GuildBadge;
 pub mod tag_adopt;
 mod settings;
+#[cfg(target_os = "macos")]
+pub mod stream_sound;
 pub(crate) mod nitro;
 mod nitro_home;
 mod nitro_settings;

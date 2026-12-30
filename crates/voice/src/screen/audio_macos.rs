@@ -1,8 +1,7 @@
 // RustCord's own (MIT OR Apache-2.0, like the rest of this crate). See crates/voice/NOTICE.md.
-//! What the Mac plays, for the shared screen, from the virtual cable `macvideo::sound` leads
-//! it into. RustCord's own sound never goes there.
+//! What the Mac plays, for the shared screen, by RustCord's own sound device
+//! (`macvideo::sound`). RustCord's own sound never goes there.
 use super::{AudioChunk, MAX_AUDIO_SAMPLES};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use macvideo::sound::Tap;
 use std::{
     sync::{
@@ -18,23 +17,27 @@ const CHUNK: usize = 960;
 /// How often the Mac's output is looked at (other speakers may be plugged in).
 const LOOK: Duration = Duration::from_millis(500);
 
-/// The cable's sound as 48 kHz stereo chunks.
+/// How long after a failure it is tried again, and how often: macOS may still be asking
+/// whether RustCord may use the microphone, which hearing any sound counts as.
+const AGAIN: Duration = Duration::from_secs(2);
+const TRIES: u32 = 15;
+
+/// Stereo sound as 48 kHz chunks.
 struct Feed {
-    channels: usize,
-    /// One per side, where the cable runs at another rate.
+    /// One per side, where the speakers run at another rate.
     resamplers: Option<[crate::mic::Resampler; 2]>,
     pending: Vec<f32>,
 }
 
 impl Feed {
-    fn new(rate: u32, channels: u16) -> Self {
+    fn new(rate: u32) -> Self {
         let resamplers = crate::mic::Resampler::new(rate).zip(crate::mic::Resampler::new(rate));
-        Self { channels: usize::from(channels.max(1)), resamplers: resamplers.map(|(left, right)| [left, right]), pending: Vec::with_capacity(MAX_AUDIO_SAMPLES) }
+        Self { resamplers: resamplers.map(|(left, right)| [left, right]), pending: Vec::with_capacity(MAX_AUDIO_SAMPLES) }
     }
 
     fn push(&mut self, samples: &[f32], mut chunk: impl FnMut(Vec<f32>)) {
-        for frame in samples.chunks_exact(self.channels) {
-            let (left, right) = (frame[0], *frame.get(1).unwrap_or(&frame[0]));
+        for frame in samples.chunks_exact(2) {
+            let (left, right) = (frame[0], frame[1]);
             match &mut self.resamplers {
                 None => self.pending.extend([left, right]),
                 Some([lefts, rights]) => {
@@ -77,9 +80,10 @@ impl Worker {
                         Err(error) => {
                             log::warn!("stream sound: {error}");
                             failures += 1;
-                            if failures == 3 {
+                            if failures == TRIES {
                                 return;
                             }
+                            std::thread::park_timeout(AGAIN);
                         }
                     }
                 }
@@ -102,45 +106,29 @@ impl Drop for Worker {
 
 /// Passes the Mac's sound on until told to stop, or (`Ok` too) until its output changed.
 fn listen(send: &Sender<AudioChunk>, ready: &Arc<AtomicBool>, epoch: &Arc<AtomicU64>, stop: &AtomicBool) -> Result<(), String> {
-    let tap = Tap::start()?;
-    let host = cpal::default_host();
-    let device = host
-        .input_devices()
-        .map_err(|e| e.to_string())?
-        .find(|device| device.id().is_ok_and(|id| id.id() == tap.cable()))
-        .ok_or("the virtual cable is gone")?;
-    let config = device.default_input_config().map_err(|e| e.to_string())?;
-    log::info!("stream sound: listening to {} ({} Hz)", crate::audio::label(&device), config.sample_rate());
-    let mut feed = Feed::new(config.sample_rate(), config.channels());
-    let (to, ready, epoch) = (send.clone(), ready.clone(), epoch.clone());
-    let failed = Arc::new(AtomicBool::new(false));
-    let failure = failed.clone();
-    let stream = device
-        .build_input_stream(
-            config.config(),
-            move |samples: &[f32], _| {
-                let secure = ready.load(Ordering::Acquire);
-                feed.push(samples, |samples| {
-                    if secure {
-                        // (Full: the transport is behind, and this would only be late.)
-                        let _ = to.try_send(AudioChunk { samples, epoch: epoch.load(Ordering::Acquire) });
-                    }
-                });
-            },
-            move |error| {
-                if crate::audio::is_fatal_error(&error) {
-                    failure.store(true, Ordering::Release);
+    let mut tap = Tap::start(|rate| {
+        log::info!("stream sound: listening at {rate} Hz");
+        let mut feed = Feed::new(rate);
+        let (to, ready, epoch) = (send.clone(), ready.clone(), epoch.clone());
+        move |samples: &[f32]| {
+            let secure = ready.load(Ordering::Acquire);
+            feed.push(samples, |samples| {
+                if secure {
+                    // (Full: the transport is behind, and this would only be late.)
+                    let _ = to.try_send(AudioChunk { samples, epoch: epoch.load(Ordering::Acquire) });
                 }
-            },
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
+            });
+        }
+    })?;
+    let start = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
         std::thread::park_timeout(LOOK);
-        if failed.load(Ordering::Acquire) || !tap.in_use() {
+        if !stop.load(Ordering::Acquire) && !tap.look() {
+            // (One that never lasts is a failure, or the speakers would stutter for good.)
+            if start.elapsed() < 2 * LOOK {
+                return Err("the sound stood still".into());
+            }
             log::info!("stream sound: the Mac's output changed");
-            std::thread::sleep(Duration::from_millis(100));
             break;
         }
     }
@@ -157,7 +145,7 @@ mod tests {
     #[test]
     fn both_sides_come_through_at_48_khz() {
         for rate in [48_000u32, 44_100, 96_000] {
-            let mut feed = Feed::new(rate, 2);
+            let mut feed = Feed::new(rate);
             let second: Vec<f32> = (0..rate).flat_map(|_| [0.5, -0.25]).collect();
             let mut out = Vec::new();
             for part in second.chunks(1024) {
