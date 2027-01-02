@@ -17,10 +17,10 @@ const CHUNK: usize = 960;
 /// How often the Mac's output is looked at (other speakers may be plugged in).
 const LOOK: Duration = Duration::from_millis(500);
 
-/// How long after a failure it is tried again, and how often: macOS may still be asking
-/// whether RustCord may use the microphone, which hearing any sound counts as.
+/// How long after a failure it is tried again: macOS may still be asking whether RustCord may
+/// use the microphone (which hearing any sound counts as), the sound device may be added
+/// meanwhile, or the Mac's output may have changed.
 const AGAIN: Duration = Duration::from_secs(2);
-const TRIES: u32 = 15;
 
 /// Stereo sound as 48 kHz chunks.
 struct Feed {
@@ -73,19 +73,32 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("rustcord-stream-sound".into())
             .spawn(move || {
-                let mut failures = 0;
-                while !stopped.load(Ordering::Acquire) {
+                // (Tried again for as long as the share lasts: giving up after a while left a
+                // share that was waiting for its permission or its sound device silent for good,
+                // with nothing to say why. Each reason is logged once.)
+                let mut said: Option<String> = None;
+                let mut failed = false;
+                while !stopped.load(Ordering::Acquire) && !send.is_closed() {
                     match listen(&send, &ready, &epoch, &stopped) {
-                        Ok(()) => failures = 0,
+                        Ok(()) => {
+                            if failed {
+                                log::info!("stream sound: the Mac's sound is passed on again");
+                            }
+                            said = None;
+                            failed = false;
+                        }
                         Err(error) => {
-                            log::warn!("stream sound: {error}");
-                            failures += 1;
-                            if failures == TRIES {
-                                return;
+                            failed = true;
+                            if said.as_deref() != Some(error.as_str()) {
+                                log::warn!("stream sound: {error}");
+                                said = Some(error);
                             }
                             std::thread::park_timeout(AGAIN);
                         }
                     }
+                }
+                if send.is_closed() {
+                    stopped.store(true, Ordering::Release);
                 }
             })
             .ok()?;
