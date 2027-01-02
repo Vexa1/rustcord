@@ -34,6 +34,61 @@ fn press_fill() -> Color32 {
 /// How much bigger "Zoom In" (or a click on the picture) shows it: Discord's 2.5×.
 const ZOOM: f32 = 2.5;
 
+/// Whether `zoom` is the fitted size (no zoom at all).
+fn fitted_zoom(zoom: f32) -> bool {
+    (zoom - 1.0).abs() < 1e-4
+}
+
+/// One wheel step's zoom: about ×1.13 per notch, however far a notch scrolls.
+/// There is no upper or lower limit; only the range of a 32-bit float stops it.
+fn wheel_zoom(zoom: f32, wheel_delta: f32, notch: f32) -> f32 {
+    if wheel_delta == 0.0 || !zoom.is_finite() || zoom <= 0.0 {
+        return zoom;
+    }
+    let step = (wheel_delta / notch.max(1.0) * 0.12).exp();
+    let next = zoom * step;
+    if next.is_finite() && next > 0.0 {
+        next
+    } else {
+        zoom
+    }
+}
+
+/// Zoom in (`factor` above 1) or out (below 1), without a hard limit.
+fn scale_zoom(zoom: f32, factor: f32) -> f32 {
+    if !zoom.is_finite() || zoom <= 0.0 || !factor.is_finite() || factor <= 0.0 {
+        return zoom;
+    }
+    let next = zoom * factor;
+    if next.is_finite() && next > 0.0 {
+        next
+    } else {
+        zoom
+    }
+}
+
+#[test]
+fn zoom_has_no_hard_limit() {
+    let mut zoom = 1.0;
+    for _ in 0..40 {
+        zoom = scale_zoom(zoom, ZOOM);
+    }
+    assert!(zoom > 1_000_000.0, "zooms far past the old 12x cap: {zoom}");
+    let mut zoom = 1.0;
+    for _ in 0..80 {
+        zoom = scale_zoom(zoom, 1.0 / ZOOM);
+    }
+    assert!(zoom < 0.0001 && zoom > 0.0, "zooms far out: {zoom}");
+    let mut wheel = 12.0;
+    for _ in 0..100 {
+        wheel = wheel_zoom(wheel, 40.0, 40.0);
+    }
+    assert!(wheel > 12.0 * 100.0, "the wheel keeps zooming in: {wheel}");
+    assert_eq!(wheel_zoom(f32::MAX, 1.0, 40.0), f32::MAX, "stays finite");
+    assert_eq!(wheel_zoom(1.0, 0.0, 40.0), 1.0);
+    assert!(fitted_zoom(1.0));
+}
+
 /// The attachment ID in a Discord CDN link
 /// (`…/attachments/{channel}/{attachment}/{file}`).
 fn attachment_id(link: &str) -> Option<u64> {
@@ -83,7 +138,8 @@ enum MoreAct {
 /// The toolbar's buttons, left to right.
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
-    Zoom,
+    ZoomOut,
+    ZoomIn,
     Forward,
     Save,
     Open,
@@ -136,8 +192,7 @@ impl RustCord {
         let room = Rect::from_min_max(grid.min + vec2(52.0, 52.0), grid.max - vec2(52.0, 52.0));
         let zoom_id = egui::Id::new("media_viewer_zoom");
         let more_id = egui::Id::new("media_viewer_more");
-        let mut zoom = ctx.data(|d| d.get_temp::<(String, f32)>(zoom_id)).filter(|(link, _)| *link == v.link).map_or(0.0, |z| z.1);
-        let was_zoomed = zoom > 0.0;
+        let mut zoom = ctx.data(|d| d.get_temp::<(String, f32)>(zoom_id)).filter(|(link, _)| *link == v.link).map_or(1.0, |z| if z.1.is_finite() && z.1 > 0.0 { z.1 } else { 1.0 });
         let mut more: Option<MoreMenu> = ctx.data(|d| d.get_temp(more_id));
         let (esc, back, ahead) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
         let mut close = false;
@@ -164,17 +219,17 @@ impl RustCord {
             let (_, scrim) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(235));
 
+            // The wheel zooms in and out, with no hard limit either way.
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 && more.is_none() {
+                let notch = ui.ctx().options(|o| o.line_scroll_speed);
+                zoom = wheel_zoom(zoom, wheel, notch);
+            }
             // The picture.
             match fitted {
-                Some(fitted) if was_zoomed => {
+                Some(fitted) if !fitted_zoom(zoom) => {
                     // Zoomed: it slides under the pointer, so every corner can be
                     // reached without dragging; the wheel zooms further.
-                    let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                    if wheel != 0.0 {
-                        // About ×1.13 per wheel notch, however far a notch scrolls.
-                        let notch = ui.ctx().options(|o| o.line_scroll_speed);
-                        zoom = (zoom * (wheel / notch * 0.12).exp()).clamp(1.25, 12.0);
-                    }
                     let size = fitted * zoom;
                     let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(screen.center());
                     let place = |size: f32, lo: f32, hi: f32, p: f32| {
@@ -184,10 +239,12 @@ impl RustCord {
                             lo - (size - (hi - lo)) * ((p - lo) / (hi - lo)).clamp(0.0, 1.0)
                         }
                     };
-                    let min = pos2(place(size.x, screen.left(), screen.right(), at.x), place(size.y, screen.top(), screen.bottom(), at.y));
-                    egui::Image::new(uri.clone()).paint_at(ui, Rect::from_min_size(min, size));
+                    if size.x.is_finite() && size.y.is_finite() {
+                        let min = pos2(place(size.x, screen.left(), screen.right(), at.x), place(size.y, screen.top(), screen.bottom(), at.y));
+                        egui::Image::new(uri.clone()).paint_at(ui, Rect::from_min_size(min, size));
+                    }
                     if scrim.clicked() {
-                        zoom = 0.0;
+                        zoom = 1.0;
                     }
                     scrim.on_hover_cursor(CursorIcon::ZoomOut);
                 }
@@ -219,7 +276,7 @@ impl RustCord {
             }
 
             // Top right: the toolbar, then Close.
-            let mut tools = vec![Tool::Zoom];
+            let mut tools = vec![Tool::ZoomOut, Tool::ZoomIn];
             let forwardable = source.as_ref().is_some_and(|m| !m.meta.deleted && !m.meta.pending && !m.meta.failed);
             if v.file.is_some() && forwardable {
                 tools.push(Tool::Forward);
@@ -238,8 +295,8 @@ impl RustCord {
             for (i, &which) in tools.iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(bar.left() + 4.0 + i as f32 * 36.0, bar.top() + 4.0), vec2(32.0, 32.0));
                 let (glyph, tip) = match which {
-                    Tool::Zoom if was_zoomed => (icon::ZOOM_OUT, "Zoom Out"),
-                    Tool::Zoom => (icon::ZOOM_IN, "Zoom In"),
+                    Tool::ZoomOut => (icon::ZOOM_OUT, "Zoom Out"),
+                    Tool::ZoomIn => (icon::ZOOM_IN, "Zoom In"),
                     Tool::Forward => (icon::FORWARD, "Forward"),
                     Tool::Save => (icon::SAVE_MEDIA, "Save Image"),
                     Tool::Open => (icon::WINDOW_LAUNCH, "Open in Browser"),
@@ -313,8 +370,8 @@ impl RustCord {
         if esc {
             if more.is_some() {
                 more = None;
-            } else if was_zoomed {
-                zoom = 0.0;
+            } else if !fitted_zoom(zoom) {
+                zoom = 1.0;
             } else {
                 close = true;
             }
@@ -328,7 +385,8 @@ impl RustCord {
         }
 
         match tool {
-            Some(Tool::Zoom) => zoom = if was_zoomed { 0.0 } else { ZOOM },
+            Some(Tool::ZoomIn) => zoom = scale_zoom(zoom, ZOOM),
+            Some(Tool::ZoomOut) => zoom = scale_zoom(zoom, 1.0 / ZOOM),
             Some(Tool::Forward) => {
                 if let (Some((ch, msg)), Some(file)) = (viewer.from, &v.file) {
                     self.start_forward_attachment(ch, msg, file.id);
@@ -410,7 +468,7 @@ impl RustCord {
 
         if let Some(i) = go {
             viewer.index = i;
-            zoom = 0.0;
+            zoom = 1.0;
             more = None;
         }
         let link = viewer.current().link.clone();

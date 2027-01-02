@@ -36,6 +36,12 @@ SEGOE = {
     0xE73E: 'check', 0xE735: 'star', 0xE734: 'star_outline', 0xE72E: 'lock', 0xE7F4: 'screen',
     0xEA18: 'shield', 0xE945: 'nitro', 0xE7BF: 'shop', 0xE787: 'calendar',
     0xE8B9: 'image', 0xE8A5: 'file', 0xE7E8: 'door_exit',
+    # Segoe code points RustCord's buttons used without a Discord icon here
+    # (they showed as empty squares): Discord's nearest icon now draws them.
+    0xE71C: 'filters_horizontal', 0xE724: 'send', 0xE72C: 'refresh',
+    0xE73F: 'fullscreen_exit', 0xE740: 'fullscreen', 0xE7C9: 'pointer',
+    0xE823: 'clock', 0xE898: ('download', 180), 0xE8A4: 'bookmark',
+    0xE8FD: 'polls', 0xED1A: 'circle_info',
 }
 # New private-use code points (Supplementary PUA-A) for icons with no Segoe slot.
 EXTRA = {
