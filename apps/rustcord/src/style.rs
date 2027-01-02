@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Visuals};
 use rencord::theme::Palette;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -36,8 +37,9 @@ pub struct Theme {
     /// Discord's positive notice bar: background and text
     /// (--notice-background-positive / --notice-text-positive).
     pub notice_positive: (Color32, Color32),
-    /// Nitro client theme gradient (None: plain theme).
-    pub gradient: Option<Gradient>,
+    /// Nitro client theme gradient (None: plain theme). Shared, so cloning a
+    /// Theme (done in each view every frame) copies no stops.
+    pub gradient: Option<Arc<Gradient>>,
     /// A client theme's text tint: the colour and how far text is mixed
     /// toward it (None: plain theme).
     pub text_mix: Option<(Color32, f32)>,
@@ -802,7 +804,7 @@ impl Theme {
             let (dh, ds, _) = hsl_of(darkest);
             self.mixed(hsl(dh, 1.0, 0.05), hsl(dh, ds, (100.0 - 0.1 * h) / 100.0), 60.0 + 0.4 * h, 30.0)
         };
-        t.gradient = Some(Gradient::even(colors, angle));
+        t.gradient = Some(Arc::new(Gradient::even(colors, angle)));
         t.overlays = Overlays::custom(base_mix, light);
         t
     }
@@ -827,7 +829,7 @@ impl Theme {
         let text = hsl(th, 1.0, if light { if blue { 0.25 } else { 0.15 } } else if blue { 0.8 } else { 0.95 });
         let base = if light { hsl(hue_of(lighter), 1.0, 0.9) } else { hsl(hue_of(darker), 1.0, 0.05) };
         let mut t = self.mixed(base, text, 50.0, 38.0);
-        t.gradient = Some(p.gradient());
+        t.gradient = Some(Arc::new(p.gradient()));
         t.overlays = Overlays::preset(light);
         t
     }
