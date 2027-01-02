@@ -223,7 +223,8 @@ A copy from a package manager is updated by the package manager instead of by Ru
 
 ### 🍎 macOS (experimental)
 
-One app for Apple Silicon and Intel Macs, macOS 11 or newer.
+One app for Apple Silicon and Intel Macs: macOS 10.15 (Catalina) or newer on Intel Macs,
+macOS 11 or newer on Apple Silicon.
 
 #### Step 1 — Install RustCord
 

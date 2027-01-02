@@ -48,5 +48,8 @@ egui-winit = { path = "crates/vendor/egui-winit" }
 epaint = { path = "crates/vendor/epaint" }
 # cpal 0.18.2 that gives silence for the microphone sound Windows flags as
 # silent, not what was left in the buffer (see process_input in
-# crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376).
+# crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376), and on
+# macOS reports system-audio loopback as unsupported instead of linking the
+# macOS 14.2 process-tap calls that keep it from loading on macOS 10.15 (see
+# crates/vendor/cpal/src/host/coreaudio/macos/loopback.rs).
 cpal = { path = "crates/vendor/cpal" }
