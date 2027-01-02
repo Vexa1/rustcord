@@ -20,6 +20,9 @@ opt-level = 2
 
 [profile.release]
 lto = "thin"
+# Each crate is optimised as one unit: faster hot paths (message drawing) and
+# a smaller binary, for a little more build time.
+codegen-units = 1
 strip = true
 
 # The voice crate's patched dependencies (from Serein, see crates/voice/NOTICE.md):

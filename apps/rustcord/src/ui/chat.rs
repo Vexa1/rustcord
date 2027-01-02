@@ -3306,7 +3306,7 @@ impl RustCord {
         super::selection::begin_frame(ui.ctx());
         let scroll = message_scroll_area(ch, !restore_ready && !jump_pending && !cm.newer && !self.msg_focus.reveal.get())
             .show_viewport(ui, |ui, viewport| {
-                ui.set_style(list_style.clone());
+                ui.set_style(list_style);
                 ui.set_width(ui.available_width());
                 let width = ui.available_width().round();
                 let origin = ui.max_rect().top();
