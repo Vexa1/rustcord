@@ -80,7 +80,10 @@ impl CustomSounds {
         }
         // Decode the start of it now, so a file that isn't audio is refused
         // before it joins the list.
-        crate::audio::mic_sound(bytes.clone(), 1.0).map_err(|e| format!("that file isn't audio RustCord can play: {e}"))?;
+        let decoded = crate::audio::mic_sound(bytes.clone(), 1.0).map_err(|e| format!("that file isn't audio RustCord can play: {e}"))?;
+        if decoded.is_empty() {
+            return Err("that file isn't audio RustCord can play".into());
+        }
         let Some(dir) = self.dir.clone() else { return Err("RustCord has no config folder".into()) };
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the sounds folder: {e}"))?;
         let id = self.next_id.max(1);

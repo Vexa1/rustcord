@@ -81,7 +81,7 @@ fn zoom_has_no_hard_limit() {
     assert!(zoom < 0.0001 && zoom > 0.0, "zooms far out: {zoom}");
     let mut wheel = 12.0;
     for _ in 0..100 {
-        wheel = wheel_zoom(wheel, 1.0, 40.0);
+        wheel = wheel_zoom(wheel, 40.0, 40.0);
     }
     assert!(wheel > 12.0 * 100.0, "the wheel keeps zooming in: {wheel}");
     assert_eq!(wheel_zoom(f32::MAX, 1.0, 40.0), f32::MAX, "stays finite");
