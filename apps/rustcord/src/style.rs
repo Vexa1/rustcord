@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Visuals};
 use rencord::theme::Palette;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -36,8 +37,9 @@ pub struct Theme {
     /// Discord's positive notice bar: background and text
     /// (--notice-background-positive / --notice-text-positive).
     pub notice_positive: (Color32, Color32),
-    /// Nitro client theme gradient (None: plain theme).
-    pub gradient: Option<Gradient>,
+    /// Nitro client theme gradient (None: plain theme). Shared, so cloning a
+    /// Theme (done in each view every frame) copies no stops.
+    pub gradient: Option<Arc<Gradient>>,
     /// A client theme's text tint: the colour and how far text is mixed
     /// toward it (None: plain theme).
     pub text_mix: Option<(Color32, f32)>,
@@ -802,7 +804,7 @@ impl Theme {
             let (dh, ds, _) = hsl_of(darkest);
             self.mixed(hsl(dh, 1.0, 0.05), hsl(dh, ds, (100.0 - 0.1 * h) / 100.0), 60.0 + 0.4 * h, 30.0)
         };
-        t.gradient = Some(Gradient::even(colors, angle));
+        t.gradient = Some(Arc::new(Gradient::even(colors, angle)));
         t.overlays = Overlays::custom(base_mix, light);
         t
     }
@@ -827,7 +829,7 @@ impl Theme {
         let text = hsl(th, 1.0, if light { if blue { 0.25 } else { 0.15 } } else if blue { 0.8 } else { 0.95 });
         let base = if light { hsl(hue_of(lighter), 1.0, 0.9) } else { hsl(hue_of(darker), 1.0, 0.05) };
         let mut t = self.mixed(base, text, 50.0, 38.0);
-        t.gradient = Some(p.gradient());
+        t.gradient = Some(Arc::new(p.gradient()));
         t.overlays = Overlays::preset(light);
         t
     }
@@ -1218,10 +1220,11 @@ fn wheel_points_per_notch() -> f32 {
     53.0
 }
 
-/// macOS: Chromium's 40 px per notch of a mouse without precise scrolling.
+/// macOS: half as far again as Chromium's 40 px per notch of a mouse without
+/// precise scrolling (macOS counts a slow turn as a tenth of a notch).
 #[cfg(target_os = "macos")]
 fn wheel_points_per_notch() -> f32 {
-    40.0
+    60.0
 }
 
 /// Prefer the system UI font where available, and add symbol/emoji
@@ -1533,6 +1536,104 @@ const SYSTEM_FALLBACKS: &[(&str, &str, bool)] = if cfg!(windows) {
     &[]
 };
 
+/// The Noto fonts in RustCord.app (packaging/macos/fonts.sh puts them there), for what the
+/// fonts above lack: styled letters first, then symbols and the scripts, in this order. macOS
+/// has fonts for most of it, but which ones, and where, changes from version to version, and
+/// 10.15 lacks many: names were full of boxes there.
+#[cfg(any(target_os = "macos", test))]
+const MAC_FONTS: &[&str] = &[
+    "NotoSansMath.ttf",
+    "NotoSans.ttf",
+    "NotoSansSymbols.ttf",
+    "NotoSansSymbols2.ttf",
+    "NotoSansCherokee.ttf",
+    "NotoSansCanadianAboriginal.ttf",
+    "NotoSansRunic.ttf",
+    "NotoSansLisu.ttf",
+    "NotoSansVai.ttf",
+    "NotoSansGeorgian.ttf",
+    "NotoSansArmenian.ttf",
+    "NotoSansEthiopic.ttf",
+    "NotoSansTifinagh.ttf",
+    "NotoSansTaiLe.ttf",
+    "NotoSansCoptic.ttf",
+    "NotoSansOgham.ttf",
+    "NotoSansKannada.ttf",
+    "NotoSansTamil.ttf",
+    "NotoSansTelugu.ttf",
+    "NotoSansMalayalam.ttf",
+    "NotoSansSinhala.ttf",
+    "NotoSansDevanagari.ttf",
+    "NotoSansBengali.ttf",
+    "NotoSansGujarati.ttf",
+    "NotoSansGurmukhi.ttf",
+    "NotoSansOriya.ttf",
+    "NotoSansKhmer.ttf",
+    "NotoSansLao.ttf",
+    "NotoSansMyanmar.ttf",
+    "NotoSerifTibetan.ttf",
+    "NotoSansJavanese.ttf",
+    "NotoSansBalinese.ttf",
+    "NotoSansYi.ttf",
+    "NotoSansMono.ttf",
+    "NotoSansThai.ttf",
+    "NotoSansLepcha.ttf",
+    "NotoSansEgyptianHieroglyphs.ttf",
+    "NotoSansMongolian.ttf",
+    "NotoSansBamum.ttf",
+    "NotoSansAvestan.ttf",
+    "NotoSansBatak.ttf",
+    "NotoSansBuginese.ttf",
+    "NotoSansCham.ttf",
+    "NotoSansCuneiform.ttf",
+    "NotoSansDeseret.ttf",
+    "NotoSansElbasan.ttf",
+    "NotoSansInscriptionalPahlavi.ttf",
+    "NotoSansLinearA.ttf",
+    "NotoSansLinearB.ttf",
+    "NotoSansMedefaidrin.ttf",
+    "NotoSansMeroitic.ttf",
+    "NotoSansNewTaiLue.ttf",
+    "NotoSansShavian.ttf",
+    "NotoSansSyriac.ttf",
+    "NotoSansTaiTham.ttf",
+    "NotoSansTaiViet.ttf",
+    "NotoSansWarangCiti.ttf",
+];
+
+/// macOS's fonts with the most characters, for whatever is still missing.
+#[cfg(target_os = "macos")]
+const MAC_LAST_RESORTS: &[(&str, &str)] = &[
+    ("stix-two-math", "/System/Library/Fonts/Supplemental/STIXTwoMath.otf"),
+    ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+    ("arial-unicode-older", "/Library/Fonts/Arial Unicode.ttf"),
+    ("geneva", "/System/Library/Fonts/Geneva.ttf"),
+];
+
+/// [`MAC_FONTS`], then [`MAC_LAST_RESORTS`], each if it is there.
+#[cfg(target_os = "macos")]
+fn add_mac_fonts(fonts: &mut FontDefinitions) {
+    let program = std::env::current_exe().ok();
+    let bundled = program.as_deref().and_then(|p| p.parent()?.parent()).map(|app| app.join("Resources/Fonts"));
+    let bundled = bundled.iter().flat_map(|dir| MAC_FONTS.iter().map(|name| (*name, dir.join(name))));
+    for (key, path) in bundled.chain(MAC_LAST_RESORTS.iter().map(|(key, path)| (*key, path.into()))) {
+        let Some(mut data) = font_file(path) else { continue };
+        if key == "NotoSansMath.ttf" || key == "stix-two-math" {
+            data = data.only(math_letters);
+        }
+        fonts.font_data.insert(key.into(), data);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(key.into());
+        }
+    }
+}
+
+/// One of Arial's files on a Mac.
+#[cfg(target_os = "macos")]
+fn mac_arial(name: &str) -> Option<FontData> {
+    ["/System/Library/Fonts/Supplemental", "/Library/Fonts"].iter().find_map(|dir| font_file(std::path::Path::new(dir).join(name)))
+}
+
 /// A family drawn in `font` (if it is there), then in `fallback`'s fonts.
 fn add_display_font(fonts: &mut FontDefinitions, key: String, font: Option<FontData>, fallback: &[String]) {
     let mut family = fallback.to_vec();
@@ -1554,9 +1655,13 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
     let mut primary_pos = 1;
     // Hebrew and Arabic come from Arial, as in Chrome with Discord's font list
     // ("gg sans", "Noto Sans", "Helvetica Neue", Helvetica, Arial): gg sans
-    // has neither, and on Windows Arial is the first of the rest that does.
+    // has neither, and on Windows and macOS Arial is the first of the rest that does.
     #[cfg(windows)]
-    if let Some(data) = font_file(windows_fonts().join("arial.ttf")) {
+    let arial = font_file(windows_fonts().join("arial.ttf"));
+    #[cfg(target_os = "macos")]
+    let arial = mac_arial("Arial.ttf");
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(data) = arial {
         fonts.font_data.insert(ARIAL_RTL.into(), data.only(hebrew_or_arabic));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(primary_pos, ARIAL_RTL.into());
         fonts.families.entry(FontFamily::Monospace).or_default().push(ARIAL_RTL.into());
@@ -1593,16 +1698,10 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
             .or_default()
             .push(key.to_string());
     }
-    // Math letters ("𝐑𝐮𝐥𝐞𝐬", U+1D400–1D7FF): none of the fonts above has
-    // them on a Mac (Windows gets them from Segoe UI Symbol); STIX Two Math
-    // does, and is used for those alone.
+    // Math letters ("𝐑𝐮𝐥𝐞𝐬", U+1D400–1D7FF) and all else the fonts above don't have on a Mac
+    // (Windows gets those letters from Segoe UI Symbol).
     #[cfg(target_os = "macos")]
-    if let Some(data) = font_file("/System/Library/Fonts/Supplemental/STIXTwoMath.otf") {
-        fonts.font_data.insert("stix-two-math".into(), data.only(math_letters));
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("stix-two-math".into());
-        }
-    }
+    add_mac_fonts(&mut fonts);
     // Whatever the fonts above lack (another script's letters in a server
     // tag, a symbol) from the fonts fontconfig falls back on, in its order:
     // what GTK apps and browsers draw it with, wherever the distribution
@@ -1631,6 +1730,11 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
             fonts.font_data.insert("arial-rtl-bold".into(), data.only(hebrew_or_arabic));
             bold.insert(0, "arial-rtl-bold".into());
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(data) = mac_arial("Arial Bold.ttf") {
+        fonts.font_data.insert("arial-rtl-bold".into(), data.only(hebrew_or_arabic));
+        bold.insert(0, "arial-rtl-bold".into());
     }
     fonts.font_data.insert("ui-semibold".into(), semibold);
     bold.insert(0, "ui-semibold".into());
@@ -1825,7 +1929,7 @@ fn add_theme_fonts(fonts: &mut FontDefinitions, theme: &ThemeFont) {
 }
 
 /// Arial, for Hebrew and Arabic only (see `install_fonts`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const ARIAL_RTL: &str = "arial-rtl";
 
 /// Thai letters, vowels, tone marks and digits.
@@ -2581,6 +2685,14 @@ mod tests {
         for (path, _) in super::fontconfig_fallbacks() {
             assert!(path.is_file(), "{}", path.display());
         }
+    }
+
+    /// RustCord.app holds the fonts the program looks for in it.
+    #[test]
+    fn the_mac_app_is_packaged_with_its_fonts() {
+        let list = include_str!("../../../packaging/macos/fonts.txt");
+        let packaged: Vec<&str> = list.lines().filter_map(|l| l.split(' ').nth(1)).collect();
+        assert_eq!(packaged, super::MAC_FONTS);
     }
 
     /// Arabic letters join (issue #13: a word came out as separate letters):

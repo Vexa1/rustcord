@@ -1558,7 +1558,7 @@ impl RustCord {
                 Act::Packs => self.guild_pages.boosts.modal = Some((gid, Modal::Packs)),
                 Act::Enable(sku) => self.boost_enable(gid, &sku),
                 Act::Configure(sku) => self.boost_configure(gid, &sku),
-                Act::Profile(u, at) => self.open_profile(u, Some(gid), at),
+                Act::Profile(u, at) => self.click_profile(u, Some(gid), at),
             }
         }
         self.boost_modals_ui(&ui.ctx().clone(), gid);

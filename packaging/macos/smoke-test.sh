@@ -1,11 +1,11 @@
 #!/bin/sh
-# Installs RustCord from the .dmg as someone would and starts it twice: signed
-# out (Discord's login page in the window) and in demo mode. A screenshot and
+# Installs RustCord from the .dmg as someone would and starts it a few times: signed
+# out (Discord's login page in the window), in demo mode, and with the game overlay. A screenshot and
 # the log of each go to dist/smoke. Fails if RustCord quits or panics.
 # Run on a Mac from the repository root, after package.sh.
 set -eu
 
-dmg=$(ls dist/RustCord-*-macos-universal.dmg | head -n 1)
+dmg=$(ls dist/RustCord-*-macos*.dmg | head -n 1)
 out=dist/smoke
 mount=$(mktemp -d)
 mkdir -p "$out"
@@ -56,3 +56,25 @@ start() {
 
 start login
 start demo --demo
+
+# The game overlay, over the desktop: what it looks like and takes, and that its shortcut
+# turns it off (the Mac may not allow the pretend key press).
+voice="$HOME/Library/Application Support/dev.RustCord.RustCord/voice.json"
+if [ ! -e "$voice" ]; then
+    echo '{"game_overlay":true,"overlay_only_in_games":false,"overlay_widgets":{"quick_actions":{"pinned":true,"right":true,"bottom":true}}}' >"$voice"
+    start overlay --demo
+    grep "overlay:" "$out/overlay.log"
+    RUST_LOG=info /Applications/RustCord.app/Contents/MacOS/rustcord --demo >"$out/overlay-off.log" 2>&1 &
+    pid=$!
+    sleep 10
+    if osascript -e 'tell application "System Events" to key code 31 using {control down, shift down}'; then
+        sleep 3
+        grep "overlay:" "$out/overlay-off.log"
+        cat "$voice" | tr ',' '\n' | grep game_overlay || true
+    fi
+    kill "$pid"
+    wait "$pid" || true
+    rm "$voice"
+else
+    echo "overlay: there are settings already, not tried"
+fi

@@ -597,6 +597,17 @@ fn tray_button(ui: &mut Ui, glyph: &str, tip: &str, alert: bool) -> egui::Respon
     resp
 }
 
+/// How far a notification `age` old has come in (0 to 1), and how much of it is left to see
+/// before it goes. In game they go by themselves; unlocked they stay.
+fn popping(age: Duration, unlocked: bool) -> (f32, f32) {
+    const IN: f32 = 0.22;
+    const OUT: f32 = 0.25;
+    let part = |time: Duration, whole: f32| (time.as_secs_f32() / whole).min(1.0);
+    let come = 1.0 - (1.0 - part(age, IN)).powi(3);
+    let left = if unlocked { 1.0 } else { part(NOTICE_TIME.saturating_sub(age), OUT) };
+    (come, left)
+}
+
 /// Notifications that show right now: in game, the ones from the last few
 /// seconds; unlocked, the recent ones.
 fn shown_notices<'a>(state: &State, input: &Input<'a>) -> Vec<&'a Notice> {
@@ -612,6 +623,16 @@ fn notifications(ui: &mut Ui, state: &mut State, input: &Input, out: &mut Output
         if let Some(left) = notices.iter().map(|n| NOTICE_TIME.saturating_sub(input.now.saturating_duration_since(n.at))).max() {
             ui.ctx().request_repaint_after(left + Duration::from_millis(20));
         }
+        if input.model.animations {
+            // When the next one starts to fade.
+            for n in &notices {
+                let (_, left) = popping(input.now.saturating_duration_since(n.at), false);
+                if left >= 1.0 {
+                    let until = (n.at + NOTICE_TIME - Duration::from_millis(250)).saturating_duration_since(input.now);
+                    ui.ctx().request_repaint_after(until.max(Duration::from_millis(16)));
+                }
+            }
+        }
     }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -622,7 +643,12 @@ fn notifications(ui: &mut Ui, state: &mut State, input: &Input, out: &mut Output
             });
         }
         for n in notices {
-            let resp = card(ui, |ui| {
+            let (come, left) = if input.model.animations { popping(input.now.saturating_duration_since(n.at), input.unlocked) } else { (1.0, 1.0) };
+            if come < 1.0 || left < 1.0 {
+                // (Only for these moments: a still overlay isn't drawn at all.)
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+            let resp = popped(ui, come, left, |ui| {
                 ui.set_width(320.0 - 24.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -667,6 +693,22 @@ fn notifications(ui: &mut Ui, state: &mut State, input: &Input, out: &mut Output
             }
         }
     });
+}
+
+/// A card on its way in (it grows to its size as it appears) or out (it fades).
+fn popped(ui: &mut Ui, come: f32, left: f32, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    if come >= 1.0 && left >= 1.0 {
+        return card(ui, add);
+    }
+    ui.scope(|ui| {
+        ui.multiply_opacity(come * left);
+        // About the middle of where a card of two lines is.
+        let scaling = 0.9 + 0.1 * come;
+        let middle = ui.cursor().min.to_vec2() + vec2(160.0, 32.0);
+        let shrink = egui::emath::TSTransform::new(middle * (1.0 - scaling), scaling);
+        ui.with_visual_transform(shrink, |ui| card(ui, add)).inner
+    })
+    .inner
 }
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> egui::Response {

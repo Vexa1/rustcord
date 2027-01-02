@@ -57,6 +57,10 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    /// RustCord: when videos' pending pictures may be painted (see `live`).
+    live_at: Option<Instant>,
+    /// RustCord: when a frame of the UI was asked of the system, until it comes.
+    ui_asked: Option<Instant>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -66,6 +70,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            live_at: None,
+            ui_asked: None,
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -146,6 +152,23 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         self.check_redraw_requests(event_loop);
     }
 
+    /// RustCord: paints videos' new pictures, or notes when they may be.
+    fn paint_live(&mut self) {
+        // The UI's own frame shows them too. It goes first: on a slow graphics
+        // card a video otherwise kept the window from answering clicks and
+        // keys. (Not waited for long: a covered window may get none.)
+        if let Some(latest) = self.ui_asked.map(|at| at + std::time::Duration::from_millis(100)) {
+            if Instant::now() < latest {
+                self.live_at = Some(latest);
+                return;
+            }
+        }
+        self.live_at = self.winit_app.paint_live().unwrap_or_else(|err| {
+            log::error!("Painting a video failed: {err}");
+            None
+        });
+    }
+
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
@@ -160,13 +183,14 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 if let Some(window) = self.winit_app.window(*window_id) {
                     log::trace!("request_redraw for {window_id:?}");
                     window.request_redraw();
+                    self.ui_asked = Some(now);
                 } else {
                     log::trace!("No window found for {window_id:?}");
                 }
                 false
             });
 
-        let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
+        let next_repaint_time = self.windows_next_repaint_times.values().copied().chain(self.live_at).min();
         if let Some(next_repaint_time) = next_repaint_time {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
         };
@@ -220,6 +244,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         crate::profile_function!(match &event {
             UserEvent::RequestRepaint { .. } => "UserEvent::RequestRepaint",
+            UserEvent::LiveVideo => "UserEvent::LiveVideo",
             #[cfg(feature = "accesskit")]
             UserEvent::AccessKitActionRequest(_) => "UserEvent::AccessKitActionRequest",
         });
@@ -251,6 +276,10 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         Ok(EventResult::Wait) // old request - we've already repainted
                     }
                 }
+                UserEvent::LiveVideo => {
+                    self.paint_live();
+                    Ok(EventResult::Wait)
+                }
                 #[cfg(feature = "accesskit")]
                 UserEvent::AccessKitActionRequest(request) => {
                     self.winit_app.on_accesskit_event(request)
@@ -263,6 +292,12 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
             log::trace!("Woke up to check next_repaint_time");
+        }
+        if self.live_at.is_some_and(|at| at <= Instant::now()) {
+            self.paint_live();
+            if self.live_at.is_none() {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
 
         self.check_redraw_requests(event_loop);
@@ -280,6 +315,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
+                    self.ui_asked = None;
                     self.winit_app.run_ui_and_paint(event_loop, window_id)
                 }
                 _ => self.winit_app.window_event(event_loop, window_id, event),

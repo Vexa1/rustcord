@@ -6,22 +6,35 @@ on:
   push:
     branches: [catalina-build]
   workflow_dispatch:
+    inputs:
+      mac:
+        description: "The Mac that builds (GitHub often has none free of one kind)"
+        type: choice
+        options: [macos-15, macos-15-intel, macos-14, macos-26, macos-26-intel]
+        default: macos-15
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.mac }}
+  cancel-in-progress: true
+
 env:
   MACOSX_DEPLOYMENT_TARGET: "10.15"
-  # Full optimisation. Ivy Bridge is the oldest CPU in any Mac that runs Catalina.
-  CARGO_PROFILE_RELEASE_LTO: fat
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-  RUSTFLAGS: -C target-cpu=ivybridge
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   dmg:
-    runs-on: macos-15-intel
+    # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
+    runs-on: ${{ inputs.mac || 'macos-15' }}
+    env:
+      # Full optimisation. Ivy Bridge is the oldest CPU in any Mac that runs Catalina.
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      RUSTFLAGS: -C target-cpu=ivybridge
     steps:
-      # Builds the code in this repository, so syncing your fork updates the app.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -30,899 +43,26 @@ jobs:
         run: brew install nasm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
 
-      - name: Patch for Catalina
-        run: |
-          cat > "$RUNNER_TEMP/patch.py" <<'PY'
-          import hashlib, pathlib, urllib.request
-          P = pathlib.Path
-
-          def edit(path, old, new):
-              p = P(path); s = p.read_text()
-              assert old in s, f"{path}: expected text not found: {old!r}"
-              p.write_text(s.replace(old, new))
-
-          # 1. The updater would install the official build (macOS 10.15+) over this one.
-          edit("apps/rustcord/src/updater.rs",
-               '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n',
-               '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n'
-               '        if cfg!(target_os = "macos") {\n            return None;\n        }\n')
-
-          # 2. Package an Intel-only app (every Catalina Mac is Intel).
-          pkg = "packaging/macos/package.sh"
-          edit(pkg, '"$arm" "$intel"\n', '"$intel"\n')
-          if '"$(dirname "$arm")/$helper" ' in P(pkg).read_text():
-              edit(pkg, '"$(dirname "$arm")/$helper" ', '')
-          for f in (pkg, "packaging/macos/smoke-test.sh"):
-              edit(f, "macos-universal", "macos10.15-intel")
-          FALLBACK = r'''
-            // Catalina build: Discord's page needs Safari 15.4 or newer and stays blank on
-            // an older engine. Show a plain sign-in form then. Its requests take the same
-            // path as the page's (window.fetch above), so RustCord makes them itself.
-            const oldEngine = !Array.prototype.at;
-            const relayFetch = window.fetch;
-            const signInForm = () => {
-              const make = (tag, css, text) => {
-                const e = document.createElement(tag);
-                e.style.cssText = css;
-                if (text) e.textContent = text;
-                return e;
-              };
-              const field = "display:block;box-sizing:border-box;width:100%;margin:8px 0;padding:11px;border-radius:6px;border:1px solid #3f4147;background:#1e1f22;color:#fff;font:15px -apple-system,sans-serif";
-              const button = field + ";background:#5865f2;border:0;cursor:pointer";
-              const screen = make("div", "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;overflow:auto;background:#131416;color:#dbdee1;font:15px -apple-system,sans-serif");
-              const card = make("div", "max-width:340px;margin:48px auto;padding:0 16px");
-              const status = make("p", "min-height:20px;color:#f9a8a8");
-              const form = make("form", "");
-              const captcha = make("div", "margin:12px 0");
-              card.append(make("h2", "color:#fff", "Log in to Discord"), form, captcha, status);
-              screen.append(card);
-              document.documentElement.append(screen);
-
-              const input = (type, placeholder, complete) => {
-                const e = make("input", field);
-                Object.assign(e, { type, placeholder, autocomplete: complete, required: true });
-                return e;
-              };
-              const say = text => { status.textContent = text || ""; };
-              let fingerprint = null;
-              relayFetch("/api/v9/experiments").then(r => r.json()).then(d => { fingerprint = d.fingerprint; }).catch(() => {});
-
-              const solve = data => new Promise((resolve, reject) => {
-                const render = () => {
-                  captcha.textContent = "";
-                  const box = make("div", "");
-                  captcha.append(box);
-                  const id = window.hcaptcha.render(box, { sitekey: data.captcha_sitekey, theme: "dark", callback: resolve });
-                  if (data.captcha_rqdata) window.hcaptcha.setData(id, { rqdata: data.captcha_rqdata });
-                };
-                if (window.hcaptcha) return render();
-                const s = document.createElement("script");
-                const known = document.querySelector("script[nonce]");
-                if (known) s.nonce = known.nonce;
-                s.src = "https://js.hcaptcha.com/1/api.js?render=explicit";
-                s.onload = () => window.hcaptcha.ready ? window.hcaptcha.ready(render) : render();
-                s.onerror = () => { s.remove(); reject(new Error("The captcha couldn't load.")); };
-                document.head.append(s);
-              });
-
-              const call = async (path, body, extra) => {
-                const headers = Object.assign({ "Content-Type": "application/json" }, fingerprint ? { "X-Fingerprint": fingerprint } : {}, extra);
-                const r = await relayFetch("/api/v9/auth/" + path, { method: "POST", headers, body: JSON.stringify(body) });
-                const data = await r.json().catch(() => ({}));
-                if (data.captcha_sitekey && !extra) {
-                  say("Complete the captcha to continue.");
-                  const solved = { "X-Captcha-Key": await solve(data) };
-                  if (data.captcha_rqtoken) solved["X-Captcha-Rqtoken"] = data.captcha_rqtoken;
-                  if (data.captcha_session_id) solved["X-Captcha-Session-Id"] = data.captcha_session_id;
-                  captcha.textContent = "";
-                  say("Signing in…");
-                  return call(path, body, solved);
-                }
-                if (!r.ok) {
-                  const first = Object.values(data.errors || {})[0];
-                  throw new Error((first && first._errors && first._errors[0].message) || data.message || "Discord answered " + r.status);
-                }
-                return data;
-              };
-
-              // (A successful sign-in never comes back here: RustCord takes the login.)
-              let busy = false;
-              const submit = work => async event => {
-                event.preventDefault();
-                if (busy) return;
-                busy = true;
-                say("Signing in…");
-                try { await work(); } catch (e) { say(e.message); }
-                busy = false;
-              };
-
-              const email = input("text", "Email or phone number", "username");
-              const password = input("password", "Password", "current-password");
-              const go = make("button", button, "Log in");
-              form.append(email, password, go);
-
-              const askCode = data => {
-                const code = input("text", data.totp ? "Code from your authenticator app (or a backup code)" : "Backup code", "one-time-code");
-                const ids = { ticket: data.ticket, login_instance_id: data.login_instance_id };
-                let bySms = false;
-                const verify = make("button", button, "Verify");
-                form.textContent = "";
-                form.append(code, verify);
-                if (data.sms) {
-                  const sms = make("button", button, "Text me a code instead");
-                  sms.type = "button";
-                  sms.onclick = submit(async () => {
-                    const sent = await call("mfa/sms/send", { ticket: data.ticket });
-                    bySms = true;
-                    code.placeholder = "Code from the text message";
-                    say("Code sent to " + (sent.phone || "your phone") + ".");
-                  });
-                  form.append(sms);
-                }
-                say("Two-factor code required.");
-                form.onsubmit = submit(async () => {
-                  const value = code.value.replace(/[\s-]/g, "");
-                  const method = bySms ? "sms" : data.totp && /^\d{6}$/.test(value) ? "totp" : "backup";
-                  await call("mfa/" + method, Object.assign({ code: value }, ids));
-                });
-              };
-
-              form.onsubmit = submit(async () => {
-                const data = await call("login", { login: email.value.trim(), password: password.value, undelete: false });
-                if (data.mfa) askCode(data);
-                else if (data.suspended_user_token) say("Discord has suspended this account.");
-              });
-            };
-          '''
-          # 3. A sign-in form for web engines too old for Discord's login page.
-          js = "apps/rustcord/src/login-handoff.js"
-          anchor = ('  addEventListener("DOMContentLoaded", () => {\n'
-                    '    if (typeof PublicKeyCredential === "undefined") note(')
-          edit(js, anchor, FALLBACK +
-               '  addEventListener("DOMContentLoaded", () => {\n'
-               '    const show = () => {\n'
-               '      if (!delivered && !document.querySelector(\'input[type="password"]\')) signInForm();\n'
-               '    };\n'
-               '    if (oldEngine) return show();\n'
-               '    setTimeout(show, 10000);\n'
-               '    if (typeof PublicKeyCredential === "undefined") note(')
-          DECODER = r'''//! H.264 decoding on the Mac's video hardware with VideoToolbox (Catalina build).
-          //! One access unit goes in and one NV12 picture comes out, synchronously. Any
-          //! failure makes the caller fall back to OpenH264.
-          #![allow(unsafe_code)] // Calls into Apple's VideoToolbox.
-          use crate::video_rgba::{Chroma, Planes};
-          use std::ffi::c_void;
-          use std::ptr::{null, null_mut};
-
-          type Ref = *const c_void;
-          type Status = i32;
-
-          #[repr(C)]
-          struct Time {
-              value: i64,
-              timescale: i32,
-              flags: u32,
-              epoch: i64,
-          }
-
-          #[repr(C)]
-          struct OutputCallback {
-              call: extern "C" fn(*mut c_void, *mut c_void, Status, u32, Ref, Time, Time),
-              context: *mut c_void,
-          }
-
-          #[link(name = "CoreFoundation", kind = "framework")]
-          unsafe extern "C" {
-              static kCFTypeDictionaryKeyCallBacks: u8;
-              static kCFTypeDictionaryValueCallBacks: u8;
-              static kCFBooleanTrue: Ref;
-              fn CFRetain(value: Ref) -> Ref;
-              fn CFRelease(value: Ref);
-              fn CFNumberCreate(allocator: Ref, kind: isize, value: *const c_void) -> Ref;
-              fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize, key_calls: *const u8, value_calls: *const u8) -> Ref;
-              fn CFBooleanGetValue(value: Ref) -> u8;
-          }
-
-          #[link(name = "CoreMedia", kind = "framework")]
-          unsafe extern "C" {
-              fn CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: Ref, count: usize, sets: *const *const u8, sizes: *const usize, length_size: i32, out: *mut Ref) -> Status;
-              fn CMBlockBufferCreateWithMemoryBlock(allocator: Ref, block: *mut c_void, length: usize, block_allocator: Ref, source: Ref, offset: usize, data_length: usize, flags: u32, out: *mut Ref) -> Status;
-              fn CMBlockBufferReplaceDataBytes(source: *const c_void, destination: Ref, offset: usize, length: usize) -> Status;
-              fn CMSampleBufferCreateReady(allocator: Ref, data: Ref, format: Ref, samples: isize, timing_count: isize, timing: *const c_void, size_count: isize, sizes: *const usize, out: *mut Ref) -> Status;
-          }
-
-          #[link(name = "CoreVideo", kind = "framework")]
-          unsafe extern "C" {
-              static kCVPixelBufferPixelFormatTypeKey: Ref;
-              fn CVPixelBufferLockBaseAddress(buffer: Ref, flags: u64) -> i32;
-              fn CVPixelBufferUnlockBaseAddress(buffer: Ref, flags: u64) -> i32;
-              fn CVPixelBufferGetWidth(buffer: Ref) -> usize;
-              fn CVPixelBufferGetHeight(buffer: Ref) -> usize;
-              fn CVPixelBufferGetPlaneCount(buffer: Ref) -> usize;
-              fn CVPixelBufferGetHeightOfPlane(buffer: Ref, plane: usize) -> usize;
-              fn CVPixelBufferGetBaseAddressOfPlane(buffer: Ref, plane: usize) -> *const u8;
-              fn CVPixelBufferGetBytesPerRowOfPlane(buffer: Ref, plane: usize) -> usize;
-          }
-
-          #[link(name = "VideoToolbox", kind = "framework")]
-          unsafe extern "C" {
-              static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: Ref;
-              static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: Ref;
-              static kVTDecompressionPropertyKey_RealTime: Ref;
-              fn VTDecompressionSessionCreate(allocator: Ref, format: Ref, specification: Ref, attributes: Ref, callback: *const OutputCallback, out: *mut Ref) -> Status;
-              fn VTDecompressionSessionDecodeFrame(session: Ref, sample: Ref, flags: u32, frame: *mut c_void, info: *mut u32) -> Status;
-              fn VTDecompressionSessionWaitForAsynchronousFrames(session: Ref) -> Status;
-              fn VTDecompressionSessionInvalidate(session: Ref);
-              fn VTSessionSetProperty(session: Ref, key: Ref, value: Ref) -> Status;
-              fn VTSessionCopyProperty(session: Ref, key: Ref, allocator: Ref, out: *mut Ref) -> Status;
-          }
-
-          const FAILED: &str = "VideoToolbox could not decode the picture";
-          const NV12_VIDEO_RANGE: i32 = i32::from_be_bytes(*b"420v");
-          const CF_NUMBER_SINT32: isize = 3;
-          const ASSURE_MEMORY_NOW: u32 = 1;
-          const READ_ONLY: u64 = 1;
-
-          /// A Core Foundation object this module owns.
-          struct Owned(Ref);
-          impl Drop for Owned {
-              fn drop(&mut self) {
-                  if !self.0.is_null() {
-                      // SAFETY: created or retained here, released once.
-                      unsafe { CFRelease(self.0) }
-                  }
-              }
-          }
-
-          #[derive(Default)]
-          struct Decoded {
-              image: Option<Owned>,
-              status: Status,
-          }
-
-          extern "C" fn output(_: *mut c_void, frame: *mut c_void, status: Status, _: u32, image: Ref, _: Time, _: Time) {
-              // SAFETY: `frame` is the `Decoded` on the stack of the decode call that is waiting.
-              let decoded = unsafe { &mut *frame.cast::<Decoded>() };
-              decoded.status = status;
-              if status == 0 && !image.is_null() {
-                  // SAFETY: retained to outlive the callback, released by `Owned`.
-                  decoded.image = Some(Owned(unsafe { CFRetain(image) }));
-              }
-          }
-
-          struct Session {
-              session: Owned,
-              format: Owned,
-              hardware: bool,
-          }
-
-          impl Drop for Session {
-              fn drop(&mut self) {
-                  // SAFETY: a live session; its reference is released afterwards by `Owned`.
-                  unsafe { VTDecompressionSessionInvalidate(self.session.0) }
-              }
-          }
-
-          impl Session {
-              fn new(sps: &[u8], pps: &[u8]) -> Result<Self, &'static str> {
-                  // SAFETY: every pointer is valid for the call it is given to, and every
-                  // object created is owned by an `Owned`.
-                  unsafe {
-                      let sets = [sps.as_ptr(), pps.as_ptr()];
-                      let sizes = [sps.len(), pps.len()];
-                      let mut format = null();
-                      if CMVideoFormatDescriptionCreateFromH264ParameterSets(null(), 2, sets.as_ptr(), sizes.as_ptr(), 4, &mut format) != 0 {
-                          return Err(FAILED);
-                      }
-                      let format = Owned(format);
-                      let dictionary = |key: Ref, value: Ref| {
-                          Owned(CFDictionaryCreate(null(), &key, &value, 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks))
-                      };
-                      let pixel_format = Owned(CFNumberCreate(null(), CF_NUMBER_SINT32, std::ptr::from_ref(&NV12_VIDEO_RANGE).cast()));
-                      let attributes = dictionary(kCVPixelBufferPixelFormatTypeKey, pixel_format.0);
-                      let specification = dictionary(kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
-                      let callback = OutputCallback { call: output, context: null_mut() };
-                      let mut session = null();
-                      if VTDecompressionSessionCreate(null(), format.0, specification.0, attributes.0, &callback, &mut session) != 0 {
-                          return Err("VideoToolbox decoder is unavailable");
-                      }
-                      let session = Owned(session);
-                      VTSessionSetProperty(session.0, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-                      let mut using = null();
-                      VTSessionCopyProperty(session.0, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, null(), &mut using);
-                      let using = Owned(using);
-                      let hardware = !using.0.is_null() && CFBooleanGetValue(using.0) != 0;
-                      Ok(Self { session, format, hardware })
-                  }
-              }
-          }
-
-          /// The NAL units of an Annex B access unit, without their start codes.
-          fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-              let mut starts = Vec::new();
-              let mut at = 0;
-              while at + 3 <= data.len() {
-                  if data[at..at + 3] == [0, 0, 1] {
-                      starts.push(at + 3);
-                      at += 3;
-                  } else {
-                      at += 1;
-                  }
-              }
-              let ends = starts.iter().skip(1).map(|next| next - 3).chain([data.len()]);
-              starts
-                  .iter()
-                  .zip(ends)
-                  .map(|(&start, end)| {
-                      let mut unit = &data[start..end];
-                      // (The zero that makes the next start code four bytes long.)
-                      while unit.last() == Some(&0) {
-                          unit = &unit[..unit.len() - 1];
-                      }
-                      unit
-                  })
-                  .filter(|unit| !unit.is_empty())
-                  .collect()
-          }
-
-          #[derive(Default)]
-          pub(crate) struct Decoder {
-              session: Option<Session>,
-              sps: Vec<u8>,
-              pps: Vec<u8>,
-              sample: Vec<u8>,
-          }
-
-          impl Decoder {
-              pub fn new() -> Result<Self, &'static str> {
-                  Ok(Self::default())
-              }
-
-              pub fn hardware_output(&self) -> bool {
-                  self.session.as_ref().is_some_and(|s| s.hardware)
-              }
-
-              pub fn decode(&mut self, data: &[u8], deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-                  self.sample.clear();
-                  for unit in nal_units(data) {
-                      match unit[0] & 0x1f {
-                          7 if unit != self.sps => {
-                              self.sps = unit.to_vec();
-                              self.session = None;
-                          }
-                          8 if unit != self.pps => {
-                              self.pps = unit.to_vec();
-                              self.session = None;
-                          }
-                          1 | 5 => {
-                              let length = u32::try_from(unit.len()).map_err(|_| FAILED)?;
-                              self.sample.extend_from_slice(&length.to_be_bytes());
-                              self.sample.extend_from_slice(unit);
-                          }
-                          _ => {}
-                      }
-                  }
-                  if self.sample.is_empty() {
-                      return Ok(());
-                  }
-                  if self.session.is_none() {
-                      if self.sps.is_empty() || self.pps.is_empty() {
-                          return Err(FAILED);
-                      }
-                      self.session = Some(Session::new(&self.sps, &self.pps)?);
-                  }
-                  let session = self.session.as_ref().ok_or(FAILED)?;
-                  let decoded = decode_sample(session, &self.sample)?;
-                  deliver_picture(&decoded, deliver)
-              }
-          }
-
-          fn decode_sample(session: &Session, data: &[u8]) -> Result<Owned, &'static str> {
-              // SAFETY: the block buffer gets its own copy of `data`; `decoded` outlives the
-              // synchronous decode, which is waited for before returning.
-              unsafe {
-                  let mut block = null();
-                  if CMBlockBufferCreateWithMemoryBlock(null(), null_mut(), data.len(), null(), null(), 0, data.len(), ASSURE_MEMORY_NOW, &mut block) != 0 {
-                      return Err(FAILED);
-                  }
-                  let block = Owned(block);
-                  if CMBlockBufferReplaceDataBytes(data.as_ptr().cast(), block.0, 0, data.len()) != 0 {
-                      return Err(FAILED);
-                  }
-                  let mut sample = null();
-                  let size = data.len();
-                  if CMSampleBufferCreateReady(null(), block.0, session.format.0, 1, 0, null(), 1, &size, &mut sample) != 0 {
-                      return Err(FAILED);
-                  }
-                  let sample = Owned(sample);
-                  let mut decoded = Decoded::default();
-                  let mut info = 0;
-                  let status = VTDecompressionSessionDecodeFrame(session.session.0, sample.0, 0, (&raw mut decoded).cast(), &mut info);
-                  VTDecompressionSessionWaitForAsynchronousFrames(session.session.0);
-                  if status != 0 || decoded.status != 0 {
-                      return Err(FAILED);
-                  }
-                  decoded.image.ok_or(FAILED)
-              }
-          }
-
-          fn deliver_picture(image: &Owned, deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-              // SAFETY: the planes are read only while the buffer is locked, within the
-              // sizes CoreVideo reports for them.
-              unsafe {
-                  if CVPixelBufferLockBaseAddress(image.0, READ_ONLY) != 0 {
-                      return Err(FAILED);
-                  }
-                  let result = if CVPixelBufferGetPlaneCount(image.0) == 2 {
-                      let plane = |index| {
-                          let stride = CVPixelBufferGetBytesPerRowOfPlane(image.0, index);
-                          let base = CVPixelBufferGetBaseAddressOfPlane(image.0, index);
-                          let length = stride * CVPixelBufferGetHeightOfPlane(image.0, index);
-                          (!base.is_null()).then(|| (std::slice::from_raw_parts(base, length), stride))
-                      };
-                      match (plane(0), plane(1)) {
-                          (Some((y, y_stride)), Some((uv, stride))) => deliver(&Planes {
-                              width: CVPixelBufferGetWidth(image.0),
-                              height: CVPixelBufferGetHeight(image.0),
-                              y,
-                              y_stride,
-                              chroma: Chroma::Interleaved { uv, stride },
-                          }),
-                          _ => Err(FAILED),
-                      }
-                  } else {
-                      Err(FAILED)
-                  };
-                  CVPixelBufferUnlockBaseAddress(image.0, READ_ONLY);
-                  result
-              }
-          }
-
-          #[cfg(test)]
-          mod tests {
-              use super::*;
-
-              /// Real H.264 from the OpenH264 encoder, decoded by VideoToolbox.
-              #[test]
-              fn videotoolbox_decodes_a_stream() {
-                  use openh264::{
-                      OpenH264API,
-                      encoder::{Encoder, EncoderConfig},
-                      formats::YUVBuffer,
-                  };
-                  let (width, height) = (1280, 720);
-                  let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
-                  let mut decoder = Decoder::new().unwrap();
-                  for picture in 0..30 {
-                      let mut data = Vec::new();
-                      encoder.encode(&YUVBuffer::new(width, height)).unwrap().write_vec(&mut data);
-                      if data.is_empty() {
-                          continue;
-                      }
-                      let mut shown = 0;
-                      decoder
-                          .decode(&data, &mut |planes| {
-                              planes.validate()?;
-                              assert_eq!((planes.width, planes.height), (width, height));
-                              shown += 1;
-                              Ok(())
-                          })
-                          .unwrap_or_else(|e| panic!("picture {picture}: {e}"));
-                      assert_eq!(shown, 1, "picture {picture}");
-                  }
-                  println!("decoded on the video hardware: {}", decoder.hardware_output());
-              }
-          }
-          '''
-          # 4. Fonts for "fancy" letters in channel names (boxes on Catalina).
-          font = urllib.request.urlopen(urllib.request.Request(
-              "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmath/NotoSansMath-Regular.ttf",
-              headers={"User-Agent": "catalina-build"})).read()
-          assert hashlib.sha256(font).hexdigest() == "3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d", "font checksum mismatch"
-          P("apps/rustcord/fonts/noto-math").mkdir(parents=True, exist_ok=True)
-          P("apps/rustcord/fonts/noto-math/NotoSansMath-Regular.ttf").write_bytes(font)
-          style = "apps/rustcord/src/style.rs"
-          edit(style, '''    if let Some(data) = font_file("/System/Library/Fonts/Supplemental/STIXTwoMath.otf") {
-          ''', '''    {
-                  let data = FontData::from_static(include_bytes!("../fonts/noto-math/NotoSansMath-Regular.ttf"));
-          ''')
-          older = '''("thonburi-older", "/System/Library/Fonts/Thonburi.ttc", false),
-          '''
-          edit(style, older, older + '''        ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", false),
-                  ("arial-unicode-older", "/Library/Fonts/Arial Unicode.ttf", false),
-                  ("geneva", "/System/Library/Fonts/Geneva.ttf", false),
-          ''')
-
-          # 5. Watch streams and cameras with the Mac's video hardware (VideoToolbox).
-          P("crates/voice/src/video_decode_macos.rs").write_text(DECODER)
-          edit("crates/voice/src/lib.rs", "mod video_decode_windows;\n",
-               'mod video_decode_windows;\n#[cfg(target_os = "macos")]\nmod video_decode_macos;\n')
-          rx = "crates/voice/src/video_receive.rs"
-          edit(rx, '''        if !cfg!(target_os = "windows") {
-                      Self::OpenH264
-          ''', '''        let mac = cfg!(target_os = "macos") && crate::settings::video_hardware_acceleration();
-                  if !(cfg!(target_os = "windows") || mac) {
-                      Self::OpenH264
-          ''')
-          edit(rx, '''    OpenH264(openh264::decoder::Decoder),
-          ''', '''    #[cfg(target_os = "macos")]
-              VideoToolbox(crate::video_decode_macos::Decoder),
-              OpenH264(openh264::decoder::Decoder),
-          ''')
-          edit(rx, '''            #[cfg(not(target_os = "windows"))]
-                      Tier::Hardware | Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
-          ''', '''            #[cfg(target_os = "macos")]
-                      Tier::Hardware => crate::video_decode_macos::Decoder::new().map(Self::VideoToolbox),
-                      #[cfg(target_os = "macos")]
-                      Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
-                      #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                      Tier::Hardware | Tier::MediaFoundation => Err("Media Foundation is Windows-only"),
-          ''')
-          edit(rx, '''            Self::OpenH264(_) => Engine::OpenH264,
-          ''', '''            #[cfg(target_os = "macos")]
-                      Self::VideoToolbox(decoder) if decoder.hardware_output() => Engine::VideoToolboxHardware,
-                      #[cfg(target_os = "macos")]
-                      Self::VideoToolbox(_) => Engine::VideoToolbox,
-                      Self::OpenH264(_) => Engine::OpenH264,
-          ''')
-          edit(rx, '''            Self::OpenH264(decoder) => {
-                          use openh264::formats::YUVSource;
-          ''', '''            #[cfg(target_os = "macos")]
-                      Self::VideoToolbox(decoder) => decoder.decode(data, deliver),
-                      Self::OpenH264(decoder) => {
-                          use openh264::formats::YUVSource;
-          ''')
-          stats = "crates/voice/src/stats.rs"
-          edit(stats, "    VaApi = 5,\n", "    VaApi = 5,\n    VideoToolboxHardware = 6,\n    VideoToolbox = 7,\n")
-          edit(stats, '''            Self::VaApi => "VA-API (hardware)",
-          ''', '''            Self::VaApi => "VA-API (hardware)",
-                      Self::VideoToolboxHardware => "VideoToolbox (hardware)",
-                      Self::VideoToolbox => "VideoToolbox",
-          ''')
-          edit(stats, "            5 => Self::VaApi,\n",
-               "            5 => Self::VaApi,\n            6 => Self::VideoToolboxHardware,\n            7 => Self::VideoToolbox,\n")
-          SCREEN = r'''// Catalina build: whole-screen capture, delivered like the camera's pictures.
-          #[link(name = "CoreGraphics", kind = "framework")]
-          unsafe extern "C" {
-              fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
-              fn CGDisplayPixelsWide(display: u32) -> usize;
-              fn CGDisplayPixelsHigh(display: u32) -> usize;
-          }
-
-          const SCREEN_FAILED: &str =
-              "The screen could not be captured; allow RustCord under Security & Privacy → Screen Recording";
-
-          fn active_displays() -> Vec<u32> {
-              let mut ids = [0u32; 16];
-              let mut count = 0u32;
-              // SAFETY: Room for as many ids as is passed as the maximum.
-              if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) } != 0 {
-                  return Vec::new();
-              }
-              ids[..(count as usize).min(16)].to_vec()
-          }
-
-          pub(super) fn displays() -> Result<Vec<super::NativeSource>, &'static str> {
-              Ok(active_displays()
-                  .into_iter()
-                  .enumerate()
-                  .map(|(index, id)| super::NativeSource {
-                      id: super::SourceId::Display(u64::from(id)),
-                      name: format!("Screen {}", index + 1),
-                  })
-                  .collect())
-          }
-
-          fn display(source: super::SourceId) -> Result<u32, &'static str> {
-              let super::SourceId::Display(id) = source else {
-                  return Err("Only whole screens can be shared on macOS");
-              };
-              active_displays()
-                  .into_iter()
-                  .find(|&display| u64::from(display) == id)
-                  .ok_or("That screen is no longer connected")
-          }
-
-          pub(super) fn display_size(source: super::SourceId) -> Result<(u32, u32), &'static str> {
-              let id = display(source)?;
-              // SAFETY: Plain queries about a listed display.
-              let (width, height) = unsafe { (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id)) };
-              Ok((width as u32, height as u32))
-          }
-
-          impl Camera {
-              /// Capture a whole screen, already scaled to `size`, at most `fps` times a second.
-              pub(crate) fn start_screen(
-                  id: u64,
-                  size: (u32, u32),
-                  fps: u32,
-                  outputs: Outputs,
-              ) -> Result<Self, &'static str> {
-                  let Outputs { frames, recycle, stop, pending, cancel: _ } = outputs;
-                  let id = display(super::SourceId::Display(id))?;
-                  // SAFETY: AVCaptureScreenInput's initializer takes a display id and may return nil.
-                  let input: Option<Retained<objc2_av_foundation::AVCaptureScreenInput>> = unsafe {
-                      msg_send![objc2_av_foundation::AVCaptureScreenInput::alloc(), initWithDisplayID: id]
-                  };
-                  let input = input.ok_or(SCREEN_FAILED)?;
-                  // SAFETY: Plain constructors.
-                  let (session, output) =
-                      unsafe { (AVCaptureSession::new(), AVCaptureVideoDataOutput::new()) };
-                  let queue = DispatchQueue::new("rustcord-screen-capture", None);
-                  let sink = FrameSink::new(Delivery {
-                      frames,
-                      recycle: Mutex::new(recycle),
-                      stop: stop.clone(),
-                      pending,
-                  });
-                  // SAFETY: BGRA pictures of the wanted size; the sink and queue live as long as the
-                  // capture; the input and output are added only where the session accepts them.
-                  unsafe {
-                      input.setMinFrameDuration(objc2_core_media::CMTime::new(1, fps.clamp(1, 60) as i32));
-                      input.setCapturesCursor(true);
-                      let format = &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
-                      let width = &*(objc2_core_video::kCVPixelBufferWidthKey as *const _ as *const NSString);
-                      let height = &*(objc2_core_video::kCVPixelBufferHeightKey as *const _ as *const NSString);
-                      let values = [
-                          NSNumber::new_u32(kCVPixelFormatType_32BGRA),
-                          NSNumber::new_u32(size.0),
-                          NSNumber::new_u32(size.1),
-                      ];
-                      let settings = NSDictionary::<NSString, AnyObject>::from_slices(
-                          &[format, width, height],
-                          &[&*values[0] as &AnyObject, &*values[1], &*values[2]],
-                      );
-                      output.setVideoSettings(Some(&settings));
-                      output.setAlwaysDiscardsLateVideoFrames(true);
-                      output.setSampleBufferDelegate_queue(
-                          Some(ProtocolObject::from_ref(&*sink)),
-                          Some(&queue),
-                      );
-                      session.beginConfiguration();
-                      let added = session.canAddInput(&input) && session.canAddOutput(&output);
-                      if added {
-                          session.addInput(&input);
-                          session.addOutput(&output);
-                      }
-                      session.commitConfiguration();
-                      if !added {
-                          return Err(SCREEN_FAILED);
-                      }
-                  }
-                  let watch = Watch::new(&input, &session, &stop);
-                  // SAFETY: A configured session; blocks until it runs (off the main thread).
-                  let running = unsafe {
-                      session.startRunning();
-                      session.isRunning()
-                  };
-                  let capture = Self { session, output, _sink: sink, _queue: queue, _watch: watch };
-                  if !running {
-                      return Err(SCREEN_FAILED);
-                  }
-                  Ok(capture)
-              }
-          }
-
-          '''
-          # 6. Screen sharing (whole screens, no sound) with AVFoundation's screen input.
-          camera = "crates/voice/src/screen/camera_macos.rs"
-          edit(camera, "fn new(device: &AVCaptureDevice, session: &AVCaptureSession,",
-               "fn new(device: &AnyObject, session: &AVCaptureSession,")
-          P(camera).write_text(P(camera).read_text().replace("#[cfg(test)]\nmod tests {", SCREEN + "#[cfg(test)]\nmod tests {", 1))
-          screen = "crates/voice/src/screen.rs"
-          edit(screen, '''            || (cfg!(target_os = "macos") && matches!(settings.source, SourceId::Camera(_)));
-          ''', '''            || (cfg!(target_os = "macos")
-                          && matches!(settings.source, SourceId::Camera(_) | SourceId::Display(_)));
-          ''')
-          edit(screen, '''            #[cfg(not(target_os = "windows"))]
-                      _ => {
-                          let _ = audio;
-          ''', '''            #[cfg(target_os = "macos")]
-                      SourceId::Display(id) => {
-                          let _ = audio;
-                          Box::new(camera::Camera::start_screen(
-                              id,
-                              (settings.width, settings.height),
-                              settings.fps,
-                              camera::Outputs {
-                                  frames: frames_send,
-                                  recycle: recycled,
-                                  stop: stopped.clone(),
-                                  pending: pending.clone(),
-                                  cancel: shared.stop.clone(),
-                              },
-                          )?)
-                      }
-                      #[cfg(not(target_os = "windows"))]
-                      _ => {
-                          let _ = audio;
-          ''')
-          edit(screen, '''    return Ok(linux::sources());
-              #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-          ''', '''    return Ok(linux::sources());
-              #[cfg(target_os = "macos")]
-              return camera::displays();
-              #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-          ''')
-          edit(screen, '''    return linux::source_size(id);
-              #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-          ''', '''    return linux::source_size(id);
-              #[cfg(target_os = "macos")]
-              return camera::display_size(id);
-              #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-          ''')
-          golive = "apps/rustcord/src/golive.rs"
-          edit(golive, '''const LISTS_WINDOWS: bool = !cfg!(target_os = "linux");''',
-               '''const LISTS_WINDOWS: bool = !cfg!(any(target_os = "linux", target_os = "macos"));''')
-          edit(golive, '''crate::i18n::tr("Your desktop asks which screen or window to share.").into(),''',
-               '''crate::i18n::tr(if cfg!(target_os = "macos") { "Choose a screen. Sound isn't shared." } else { "Your desktop asks which screen or window to share." }).into(),''')
-          edit("crates/voice/Cargo.toml", '"CMSampleBuffer", "CMFormatDescription"]',
-               '"CMSampleBuffer", "CMFormatDescription", "CMTime"]')
-          # 7. Backup fonts for styled alphabets, symbols and more scripts, used only for
-          #    characters the fonts above lack. Bold and medium text inherit them.
-          FONTS = [
-              ("notosans",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
-               "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d"),
-              ("notosanssymbols",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf",
-               "f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7"),
-              ("notosanssymbols2",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf",
-               "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21"),
-              ("notosanscherokee",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscherokee/NotoSansCherokee%5Bwght%5D.ttf",
-               "865d9e644f5011f2020a10325b7242f85c9c8ef0edece00e5ed743e5dfb275fd"),
-              ("notosanscanadianaboriginal",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscanadianaboriginal/NotoSansCanadianAboriginal%5Bwght%5D.ttf",
-               "81b0f7e7ca48b28e343bb6a523a066743acedfbb29f374cbe4501e6d5f08f7af"),
-              ("notosansrunic",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansrunic/NotoSansRunic-Regular.ttf",
-               "615b6c1166a8c51816dc1536784acbf486547e3bed03dbfdd70910e10066793b"),
-              ("notosanslisu",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslisu/NotoSansLisu%5Bwght%5D.ttf",
-               "669592efd358c495000ae79201dbec736d877d04fabf4dfc4dfb887cd9eeac40"),
-              ("notosansvai",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansvai/NotoSansVai-Regular.ttf",
-               "1ee63dafc2d2a71c42d7bb06259ae1728d8fd155bc752254a1cc5a7002e13a8d"),
-              ("notosansgeorgian",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgeorgian/NotoSansGeorgian%5Bwdth%2Cwght%5D.ttf",
-               "dc591156f36842d38996c4a7a17fee9bb58e45da3e2cac7a31b7d33de700adb9"),
-              ("notosansarmenian",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansarmenian/NotoSansArmenian%5Bwdth%2Cwght%5D.ttf",
-               "0870908d8318435a5daf1cd280ae15063f990cd9ad60f3e94c734ce9e1ffef71"),
-              ("notosansethiopic",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansethiopic/NotoSansEthiopic%5Bwdth%2Cwght%5D.ttf",
-               "0dbccc00b22d180ebd6a4bd8a733918a29e709fa6798023adc3e6cd40da65077"),
-              ("notosanstifinagh",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstifinagh/NotoSansTifinagh-Regular.ttf",
-               "b08755bdee9835ebbca1095460e36a9e2f3ae396919fd0fa2377d9b4a3388f7e"),
-              ("notosanstaile",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstaile/NotoSansTaiLe-Regular.ttf",
-               "eeb4c41d8e1a6075f7e580cc159dff424e2f61e64f5edcd57b5e8ca57d58a2ea"),
-              ("notosanscoptic",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanscoptic/NotoSansCoptic-Regular.ttf",
-               "51990af1bb0df7be8bfe98fda97769cecfa36eee15381e5504df400276abd735"),
-              ("notosansogham",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansogham/NotoSansOgham-Regular.ttf",
-               "6a70572d381f3a54fdaa3b373b865f4d97377c65434493b294b1dfacc7c4f58c"),
-              ("notosanskannada",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanskannada/NotoSansKannada%5Bwdth%2Cwght%5D.ttf",
-               "cca4f3b3a8cb12fb261f1b43baf5d2f7f59d90fe123d41f0065ed3a183997ec9"),
-              ("notosanstamil",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstamil/NotoSansTamil%5Bwdth%2Cwght%5D.ttf",
-               "aa3a9b321f4b0bb2c40203ffbde9af89713227866e0e13f76e5b9eeea727cf88"),
-              ("notosanstelugu",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstelugu/NotoSansTelugu%5Bwdth%2Cwght%5D.ttf",
-               "e618af7bf999df192ed4f388eba2e563f2b5015034e9cbb317b5bd793bd7334d"),
-              ("notosansmalayalam",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmalayalam/NotoSansMalayalam%5Bwdth%2Cwght%5D.ttf",
-               "312e0e7c3cc15fa09eb42a8f749eeb246b593ed420e3c81aafe8d910c3a6fb56"),
-              ("notosanssinhala",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanssinhala/NotoSansSinhala%5Bwdth%2Cwght%5D.ttf",
-               "9bd93e407a278075be403324063bc94a7e306c44de4df81214e932330c22eecf"),
-              ("notosansbengali",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansbengali/NotoSansBengali%5Bwdth%2Cwght%5D.ttf",
-               "dcd42978094e584a849c84a51450eeac40c8826057d566ea6d4b9627a403a05a"),
-              ("notosansgujarati",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgujarati/NotoSansGujarati%5Bwdth%2Cwght%5D.ttf",
-               "9901d8552f1dd5d2c50dbd4caa6f6e174e74e8264f06594ab259ae6e7b1ac428"),
-              ("notosansgurmukhi",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansgurmukhi/NotoSansGurmukhi%5Bwdth%2Cwght%5D.ttf",
-               "1e6f728fa620e566f842d81e220265813faa12771214765d289c98e035adc5f2"),
-              ("notosansoriya",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansoriya/NotoSansOriya%5Bwdth%2Cwght%5D.ttf",
-               "910342275d619081b896b4ed25fd9ad6ff320c25591b810de1fcc4beb153ba82"),
-              ("notosanskhmer",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanskhmer/NotoSansKhmer%5Bwdth%2Cwght%5D.ttf",
-               "f37a8431a0c5d5ed2f81a767417546aca576a81fb7eff9c924d46aecf828f2ca"),
-              ("notosanslao",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslao/NotoSansLao%5Bwdth%2Cwght%5D.ttf",
-               "9608b94603a82d09a8038946f9775242f99e3b3459b7f1e4d5b335b578cd7ab3"),
-              ("notosansmyanmar",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmyanmar/NotoSansMyanmar%5Bwdth%2Cwght%5D.ttf",
-               "7abbbfbe2514105d7ce94937aee3feb2ba89b73a256c8b77b5866bd9b83e32ec"),
-              ("notoseriftibetan",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notoseriftibetan/NotoSerifTibetan%5Bwght%5D.ttf",
-               "060ec022b04c306de3f58d051fb0e1cf81a5b610c5910fbfc43bba154c057cda"),
-              ("notosansjavanese",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansjavanese/NotoSansJavanese%5Bwght%5D.ttf",
-               "0bcb88de05a855aec38471d6317e860fa2a40d1c3ca93f2736b7c34ad9288d90"),
-              ("notosansbalinese",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansbalinese/NotoSansBalinese%5Bwght%5D.ttf",
-               "ccca9d3492b86930d8e0272d1e06d9e2e11147489b04d9858aa58e766cc30374"),
-              ("notosansyi",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansyi/NotoSansYi-Regular.ttf",
-               "ee4de376a1e4f3c4bc7e116f4f46538348716b8408b86a0fc18c1c6128d2e56d"),
-              ("notosansmono",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmono/NotoSansMono%5Bwdth%2Cwght%5D.ttf",
-               "2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081"),
-              ("notosansthai",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansthai/NotoSansThai%5Bwdth%2Cwght%5D.ttf",
-               "5a1c559bb539583c8a1fd99d1c5b9491e5e14478c9cd2bd0970d5c3096cc9ef8"),
-              ("notosanslepcha",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanslepcha/NotoSansLepcha-Regular.ttf",
-               "9624931ae8f9a8a2a45233e5486fac1a80f333a0b3a25f84d0e2484363914f84"),
-              ("notosansegyptianhieroglyphs",
-               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansegyptianhieroglyphs/NotoSansEgyptianHieroglyphs-Regular.ttf",
-               "b792accc6207ca9caa59fc67f53926b6985a99d255dd432d7c68b68a6dfd62f8"),
-          ]
-          P("apps/rustcord/fonts/fallback").mkdir(parents=True, exist_ok=True)
-          entries = ""
-          for name, url, digest in FONTS:
-              data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "catalina-build"})).read()
-              assert hashlib.sha256(data).hexdigest() == digest, name + " checksum mismatch"
-              P(f"apps/rustcord/fonts/fallback/{name}.ttf").write_bytes(data)
-              entries += f'        ("catalina-{name}", include_bytes!("../fonts/fallback/{name}.ttf").as_slice()),\n'
-          anchor = '''    #[cfg(target_os = "linux")]
-              {
-                  let added = add_last_resort_fonts(&mut fonts, fontconfig_fallbacks());
-          '''
-          edit("apps/rustcord/src/style.rs", anchor, '''    #[cfg(target_os = "macos")]
-              for (name, bytes) in [
-          ''' + entries + '''    ] {
-                  fonts.font_data.insert(name.into(), FontData::from_static(bytes));
-                  for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                      fonts.families.entry(family).or_default().push(name.into());
-                  }
-              }
-          ''' + anchor)
-          print("patched")
-          PY
-          python3 "$RUNNER_TEMP/patch.py"
-
-      # A few minutes: a mistake in the video decoder stops here, not after the long build.
-      - name: Check that the video decoder links
-        run: cargo test -p voice --target x86_64-apple-darwin --no-run
-
-      # If this step shows a warning, the app still works: it falls back to software.
-      - name: Test hardware video decoding
-        continue-on-error: true
-        run: cargo test -p voice --target x86_64-apple-darwin videotoolbox -- --nocapture
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: |
-          if [ -d crates/nowplaying-mac-helper ]; then
-            cargo build --release -p rustcord -p nowplaying-mac-helper --target x86_64-apple-darwin
-          else
-            cargo build --release -p rustcord --target x86_64-apple-darwin
-          fi
+        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper -p stream-sound-driver --target x86_64-apple-darwin
 
       - name: Check the program against Catalina
-        run: |
-          bin=target/x86_64-apple-darwin/release/rustcord
-          otool -l "$bin" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN/{f=1} f && /minos|version/{print "minimum macOS: " $2; exit}'
-          if nm -u "$bin" | grep ProcessTap; then echo "macOS 14 audio calls are still linked"; exit 1; fi
-          # A newer-macOS framework that is required (not weak) stops the app opening.
-          if otool -l "$bin" | grep -A2 'cmd LC_LOAD_DYLIB' | grep -E 'UniformTypeIdentifiers|ScreenCaptureKit'; then
-            echo "requires a framework Catalina doesn't have"; exit 1
-          fi
+        run: sh packaging/macos/check-catalina.sh target/x86_64-apple-darwin/release/rustcord
 
       - name: Make the DMG
-        run: |
-          bin=target/x86_64-apple-darwin/release/rustcord
-          sh packaging/macos/package.sh "$bin" "$bin"
+        run: sh packaging/macos/package.sh --intel
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RustCord-Catalina
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
 
       - name: Start it once (on the build Mac, not Catalina)
         run: sh packaging/macos/smoke-test.sh
@@ -930,8 +70,48 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: RustCord-Catalina
-          path: |
-            dist/*.dmg
-            dist/*.dmg.sha256
-            dist/smoke/
+          name: RustCord-Catalina-smoke-test
+          path: dist/smoke/
+          if-no-files-found: ignore
+
+  # The Mac's video hardware, the drawing code and the app, on a real Mac.
+  test:
+    # An Apple Silicon Mac builds for Intel too, and runs it (Rosetta).
+    runs-on: ${{ inputs.mac || 'macos-15' }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the sound device
+        # Put where macOS's sound server looks for it, as RustCord does when asked to.
+        run: |
+          cargo build --locked -p stream-sound-driver
+          driver="/Library/Audio/Plug-Ins/HAL/RustCord Sound.driver"
+          sudo mkdir -p "$driver/Contents/MacOS"
+          sudo cp crates/stream-sound-driver/Info.plist "$driver/Contents/"
+          sudo cp target/debug/libstream_sound_driver.dylib "$driver/Contents/MacOS/stream_sound_driver"
+          sudo codesign --force --sign - "$driver"
+          sudo killall coreaudiod
+          sleep 5
+          cargo test --locked -p macvideo --lib -- --ignored --nocapture another_programs_sound
+
+      - name: Open two windows
+        # For the capture of single windows to have something to look at.
+        run: |
+          open -a TextEdit README.md
+          open -a Calculator
+          sleep 5
+
+      - name: Test the video code
+        run: cargo test --locked -p macvideo -p voice -- --nocapture
+
+      - name: Test the rest
+        if: always()
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p rustcord -p egui-winit -p egui_glow -p eframe

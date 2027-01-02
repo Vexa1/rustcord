@@ -488,6 +488,10 @@ impl Plugin for FakeMessage {
         self.messages_for(channel, cx.me)
     }
 
+    fn provides_fake_messages(&self) -> bool {
+        true
+    }
+
     fn message_actions(&self, _cx: &Cx, msg: &Message) -> Vec<MessageAction> {
         if !msg.meta.fake {
             return Vec::new();

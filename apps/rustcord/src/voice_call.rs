@@ -403,6 +403,8 @@ pub struct VoicePrefs {
     pub hide_stream_info: bool,
     /// Soundboard Volume (0–100 %): how loud sounds play for you.
     pub soundboard_volume: f32,
+    /// How loud your own stream's sound is for its viewers (percent, up to 200).
+    pub stream_audio_volume: f32,
     /// How often you played each sound (the picker's "Frequently Used").
     pub sound_uses: std::collections::HashMap<u64, u32>,
     /// Input mode: Push to Talk (send only while `ptt_key` is held) instead of
@@ -465,6 +467,12 @@ pub struct VoicePrefs {
     /// "Enable overlay clickable regions": widgets made clickable in game
     /// (and notifications) take clicks while the overlay is locked.
     pub overlay_clickable: bool,
+    /// Turns the overlay on and off from anywhere, on macOS: a key (0: none) and modifiers,
+    /// as the lock shortcut's.
+    pub overlay_switch_key: u32,
+    pub overlay_switch_mods: u32,
+    /// Notifications pop in and fade out in the overlay.
+    pub overlay_animations: bool,
     /// Overlay notifications: "Messages" (a notice for each text message
     /// notification) and "Welcome" (a notice when the overlay opens).
     pub overlay_notify_messages: bool,
@@ -506,6 +514,7 @@ impl Default for VoicePrefs {
             skip_hide_own_video_alert: false,
             hide_stream_info: false,
             soundboard_volume: 100.0,
+            stream_audio_volume: 100.0,
             sound_uses: Default::default(),
             push_to_talk: false,
             ptt_key: 0,
@@ -538,6 +547,10 @@ impl Default for VoicePrefs {
             overlay_lock_key: 0xc0,
             overlay_lock_mods: 4,
             overlay_clickable: true,
+            // Ctrl + Shift + O.
+            overlay_switch_key: 0x4f,
+            overlay_switch_mods: 6,
+            overlay_animations: true,
             overlay_notify_messages: true,
             overlay_notify_welcome: true,
             overlay_widgets: OverlayLayout::default(),
@@ -548,6 +561,11 @@ impl Default for VoicePrefs {
 
 impl VoicePrefs {
     /// Whether the Game Overlay shows over a game (its program's file name).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn overlay_switch_key(&self) -> Option<(u32, u32)> {
+        (self.overlay_switch_key != 0).then_some((self.overlay_switch_key, self.overlay_switch_mods))
+    }
+
     pub fn overlay_on_for(&self, exe: &str) -> bool {
         !self.overlay_off_games.iter().any(|g| g.exe == exe)
     }
@@ -593,6 +611,9 @@ impl VoicePrefs {
         self.overlay_lock_key = old.overlay_lock_key;
         self.overlay_lock_mods = old.overlay_lock_mods;
         self.overlay_clickable = old.overlay_clickable;
+        self.overlay_switch_key = old.overlay_switch_key;
+        self.overlay_switch_mods = old.overlay_switch_mods;
+        self.overlay_animations = old.overlay_animations;
         self.overlay_notify_messages = old.overlay_notify_messages;
         self.overlay_notify_welcome = old.overlay_notify_welcome;
         self.overlay_widgets = old.overlay_widgets;
@@ -713,6 +734,8 @@ pub struct VoiceUi {
     /// Discord's "Are you sure?" before hiding your own camera, while it's up:
     /// whether its "Don't ask again" is ticked.
     pub hide_own_video_alert: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub stream_sound: crate::ui::stream_sound::StreamSound,
 }
 
 impl VoiceUi {
@@ -723,7 +746,12 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let ui = Self {
+            #[cfg(target_os = "macos")]
+            stream_sound: Default::default(),
+            prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0,
+            hide_own_video_alert: None,
+        };
         ui.apply();
         ui
     }
@@ -733,6 +761,7 @@ impl VoiceUi {
         voice::set_audio_settings(&self.prefs.audio());
         voice::set_video_hardware_acceleration(self.prefs.video_hardware_acceleration);
         voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
+        voice::set_stream_audio_volume(self.prefs.stream_audio_volume / 100.0);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
         crate::hotkey::set_push_to_talk((self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key));
         let toggle = |which| self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which));
@@ -1799,8 +1828,6 @@ impl RustCord {
         }
         let wait = REJOIN_BACKOFF[v.attempt];
         v.attempt += 1;
-        let streaming = self.go_live.is_some() || !self.watching.is_empty();
-        let Some(v) = self.voice.as_mut() else { return };
         log::info!("voice: rejoin {} in {:?}: {why}", v.attempt, wait);
         // Stop the old call; its late events belong to an old generation.
         v.gen = next_gen();
@@ -1812,10 +1839,10 @@ impl RustCord {
         v.speaking.clear();
         v.rejoin = Some(Rejoin { due: Instant::now() + wait, left_at: None, departed: false, why });
         self.backend.send(Command::VoiceDisconnect);
-        // Streams ride on the call: they end with it (rejoin, then share again).
-        if streaming {
-            self.end_streams();
-            self.toast(crate::i18n::tr("Voice reconnecting: the stream stopped."), false);
+        // Streams ride on the call: they end with it, and start again once it is back.
+        let channel = v.channel;
+        if self.interrupt_streams(channel) {
+            self.toast(crate::i18n::tr("Voice reconnecting: the stream comes back by itself."), false);
         }
     }
 
@@ -2429,7 +2456,7 @@ mod tests {
 
     #[test]
     fn the_default_device_row_names_the_device_like_discord() {
-        let mut ui = VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let mut ui = VoiceUi { #[cfg(target_os = "macos")] stream_sound: Default::default(), prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
         let word = system_default_name();
         assert_eq!(ui.device_subtitle(true), word);
         let mic = voice::AudioDevice { id: "mic".into(), name: "Микрофон (HK2)".into() };

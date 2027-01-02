@@ -1303,6 +1303,29 @@ fn invite_lookup(code: &str) -> (u16, Value) {
     }
 }
 
+/// The words and who wrote it, a page at a time; the other filters aren't modelled.
+fn demo_search(state: &DemoState, filters: &discord::http::SearchQuery) -> (u64, Vec<Message>) {
+    let q = filters.content.to_lowercase();
+    let mut hits: Vec<Message> = state
+        .messages
+        .lock()
+        .map(|m| m.values().filter(|v| v["content"].as_str().is_some_and(|c| c.to_lowercase().contains(&q))).cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| Message::deserialize(v).ok())
+        .filter(|m| filters.author_id.is_empty() || filters.author_id.contains(&m.author.id))
+        .filter(|m| filters.has.is_empty() || filters.has.iter().any(|what| crate::ui::universal::has(m, what)))
+        .filter(|m| filters.min_id.is_none_or(|id| m.id >= id) && filters.max_id.is_none_or(|id| m.id < id))
+        .collect();
+    // (Most Relevant: newest first, as nothing ranks the words here.)
+    hits.sort_by_key(|m| std::cmp::Reverse(m.id));
+    if filters.sort == discord::http::SearchSort::Oldest {
+        hits.reverse();
+    }
+    let total = hits.len() as u64;
+    (total, hits.into_iter().skip(filters.offset as usize).take(discord::http::SEARCH_PAGE as usize).collect())
+}
+
 fn dispatch(em: &Emitter, name: &str, data: Value) {
     em.emit(Event::Gateway(GatewayEvent::Dispatch { name: name.into(), data }));
 }
@@ -1423,7 +1446,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     }
                 }
             }
-            Command::LoadCachedMessages { .. } => {}
+            Command::LoadCachedMessages { .. } | Command::WarmMessages { .. } => {}
             Command::FetchMessages { channel, page } => {
                 use crate::store::Page;
                 let before = match page {
@@ -1597,6 +1620,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 let text = if url.ends_with(".md") { DEMO_NOTES } else { DEMO_SOURCE };
                 em.emit(Event::TextPreview { url, result: Ok((crate::ui::text_preview::decode(text.as_bytes(), false), 0)) });
             }
+            Command::FetchChannel { .. } => {}
             Command::SubscribeMembers { guild, .. } => {
                 dispatch(&em, "GUILD_MEMBER_LIST_UPDATE", if blank() { blank_member_list(guild.0) } else { member_list(guild.0) });
             }
@@ -1606,25 +1630,11 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 em.emit(Event::Pins { channel, before, result: Ok(discord::http::PinsPage { messages, last_pinned_at: None, has_more: false }) });
             }
             Command::Search { query, filters, .. } => {
-                // The words and who wrote it; the other filters aren't modelled.
-                let q = filters.content.to_lowercase();
-                let mut hits: Vec<Message> = state
-                    .messages
-                    .lock()
-                    .map(|m| m.values().filter(|v| v["content"].as_str().is_some_and(|c| c.to_lowercase().contains(&q))).cloned().collect::<Vec<_>>())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|v| Message::deserialize(v).ok())
-                    .filter(|m| filters.author_id.is_empty() || filters.author_id.contains(&m.author.id))
-                    .collect();
-                // (Most Relevant: newest first, as nothing ranks the words here.)
-                hits.sort_by_key(|m| std::cmp::Reverse(m.id));
-                if filters.sort == discord::http::SearchSort::Oldest {
-                    hits.reverse();
-                }
-                let total = hits.len() as u64;
-                let page: Vec<Message> = hits.into_iter().skip(filters.offset as usize).take(discord::http::SEARCH_PAGE as usize).collect();
-                em.emit(Event::Search { query, filters, result: Ok((total, page)) });
+                let result = Ok(demo_search(&state, &filters));
+                em.emit(Event::Search { query, filters, result });
+            }
+            Command::SearchPlace { run, place, filters } => {
+                em.emit(Event::SearchedPlace { run, place, offset: filters.offset, result: Ok(demo_search(&state, &filters)) });
             }
             Command::RequestMembers { .. } | Command::SearchMembers { .. } => {}
             Command::StreamCreate { .. } | Command::StreamWatch(_) | Command::StreamDelete(_) | Command::StreamSetPaused { .. } => {}

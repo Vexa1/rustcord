@@ -37,10 +37,7 @@ on:
       - "website/**"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/*.*"
-      - ".github/workflows/linux.yml"
-      - ".github/workflows/package-managers.yml"
       - ".github/workflows/website.yml"
-      - ".github/workflows/windows.yml"
   pull_request:
     paths-ignore:
       - "*.md"
@@ -279,7 +276,7 @@ jobs:
         env:
           RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
         # And the Now Playing helper that goes in RustCord.app's Frameworks.
-        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper --target ${{ matrix.target }}
+        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper -p stream-sound-driver --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
         with:
@@ -287,6 +284,7 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/rustcord
             target/${{ matrix.target }}/release/libnowplaying_mac_helper.dylib
+            target/${{ matrix.target }}/release/libstream_sound_driver.dylib
           retention-days: 3
 
   test:
@@ -312,8 +310,31 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Test the sound device
+        # Put where macOS's sound server looks for it, as RustCord does when asked to.
+        run: |
+          cargo build --locked -p stream-sound-driver
+          driver="/Library/Audio/Plug-Ins/HAL/RustCord Sound.driver"
+          sudo mkdir -p "$driver/Contents/MacOS"
+          sudo cp crates/stream-sound-driver/Info.plist "$driver/Contents/"
+          sudo cp target/debug/libstream_sound_driver.dylib "$driver/Contents/MacOS/stream_sound_driver"
+          sudo codesign --force --sign - "$driver"
+          sudo killall coreaudiod
+          sleep 5
+          cargo test --locked -p macvideo --lib -- --ignored --nocapture another_programs_sound
+
+      - name: Open two windows
+        # For the capture of single windows to have something to look at.
+        run: |
+          open -a TextEdit README.md
+          open -a Calculator
+          sleep 5
+
+      - name: Test the video code
+        run: cargo test --locked -p macvideo -- --nocapture
+
       - name: Test
-        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p stream-sound-driver -p rencord -p voice -p rustcord -p egui-winit -p egui_glow -p eframe
 
   package:
     # Waits for the tests too: a failed test stops the .dmg and the release.

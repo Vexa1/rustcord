@@ -4234,7 +4234,7 @@
   "Voice disconnected: {r}": "Гласовата връзка е прекъсната: {r}",
   "Voice message recording stopped.": "Записването на гласовото съобщение е спряно.",
   "Voice needs a real account (this is the demo).": "За глас е нужен истински акаунт (това е демо).",
-  "Voice reconnecting: the stream stopped.": "Гласът се свързва повторно: стриймът спря.",
+  "Voice reconnecting: the stream comes back by itself.": "Гласът се свързва повторно: стриймът ще се върне сам.",
   "Voice server": "Гласов сървър",
   "Volume: {n}%": "Сила на звука: {n}%",
   "Vote": "Гласуване",

@@ -123,6 +123,10 @@ features = [
 ]
 optional = true
 
+# RustCord: pictures of videos in memory the graphics card shares.
+[target."cfg(target_os = \"macos\")".dependencies.macvideo]
+path = "../../macvideo"
+
 [dev-dependencies.criterion]
 version = "0.5.1"
 default-features = false

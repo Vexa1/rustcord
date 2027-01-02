@@ -148,12 +148,14 @@ const GAME_FOLDERS: &[&str] = &[
     "/games/",
     // Linux launchers' own folders.
     "/lutris/",
+    // Minecraft's own Java, on macOS.
+    "/application support/minecraft/",
     "/itch/apps/",
 ];
 
 /// Games known by their program (file names without ".exe").
 const GAME_EXES: &[&str] =
-    &["javaw", "robloxplayerbeta", "geometrydash", "cs2", "dota2", "osu!", "minecraft.windows", "gta5", "r5apex", "eldenring", "overwatch", "hl2", "tf_win64", "hl2_linux", "tf_linux64"];
+    &["javaw", "robloxplayerbeta", "robloxplayer", "geometrydash", "cs2", "dota2", "osu!", "minecraft.windows", "gta5", "r5apex", "eldenring", "overwatch", "hl2", "tf_win64", "hl2_linux", "tf_linux64"];
 
 /// Apps that are never games: the ones in [`NOT_GAMES`] and Windows' own
 /// programs (menus, search and the like are hosted in windows that fill the
@@ -207,6 +209,8 @@ mod tests {
         assert!(classify(Some("/home/u/.local/share/steam/steamapps/common/game/game.x86_64"), false));
         assert!(!classify(Some("/usr/lib/firefox/firefox"), true));
         assert!(!classify(Some("/applications/safari.app/contents/macos/safari"), true));
+        assert!(classify(Some("/applications/roblox.app/contents/macos/robloxplayer"), false));
+        assert!(classify(Some("/users/u/library/application support/minecraft/runtime/java-runtime-gamma/mac-os/java-runtime-gamma/jre.bundle/contents/home/bin/java"), false));
         // Anti-cheat protected: only a window filling the screen tells.
         assert!(classify(None, true));
         assert!(!classify(None, false));

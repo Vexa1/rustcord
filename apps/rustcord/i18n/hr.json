@@ -4205,7 +4205,7 @@
   "Voice disconnected: {r}": "Glas odspojen: {r}",
   "Voice message recording stopped.": "Snimanje glasovne poruke je zaustavljeno.",
   "Voice needs a real account (this is the demo).": "Glas treba pravi račun (ovo je demo).",
-  "Voice reconnecting: the stream stopped.": "Glas se ponovno povezuje: stream je stao.",
+  "Voice reconnecting: the stream comes back by itself.": "Glas se ponovno povezuje: stream će se sam nastaviti.",
   "Voice server": "Glasovni server",
   "Volume: {n}%": "Glasnoća: {n}%",
   "Vote": "Glasaj",

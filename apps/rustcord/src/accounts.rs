@@ -1,7 +1,8 @@
 //! Saved accounts, for switching between them as Discord's "Switch Accounts" does.
 //!
 //! Each account's token is kept in the OS credential store (Windows Credential
-//! Manager) under its user ID. `accounts.json` in the config folder holds only
+//! Manager) under its user ID; on macOS in a file only you can read, encrypted for
+//! this Mac (see [`login_file`]). `accounts.json` in the config folder holds only
 //! what the switcher shows (ID, names, avatar) and which account is active.
 //! Each account has its own folder for what belongs to it alone: its place in
 //! the app and last status (config), and its account snapshot and cached
@@ -79,6 +80,89 @@ fn entry_name(id: Id) -> String {
     format!("{LEGACY_ENTRY}:{id}")
 }
 
+/// macOS's Keychain ties an item to the exact program that saved it unless Apple knows its
+/// developer, so every new version of RustCord was a stranger to it: it asked for the
+/// Keychain's password, or looked logged out. The login is a file instead, beside the
+/// account's settings: readable by your user alone, and encrypted with a key made from this
+/// Mac's hardware id, so a copy of it in a backup or on another computer says nothing.
+/// (A program running as you could still work that key out, as it could read a browser's
+/// cookies.)
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod login_file {
+    use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+    use discord::model::Id;
+    use std::path::{Path, PathBuf};
+
+    const NONCE: usize = 12;
+
+    pub fn path(id: Id) -> Option<PathBuf> {
+        super::config_folder(id).map(|d| d.join("login"))
+    }
+
+    /// What this Mac is known by, whatever is installed on it.
+    #[cfg(target_os = "macos")]
+    pub fn machine() -> Option<[u8; 16]> {
+        extern "C" {
+            fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> i32;
+        }
+        let mut id = [0u8; 16];
+        let wait = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+        // SAFETY: fills the 16 bytes of a uuid_t, waiting for at most `wait`.
+        (unsafe { gethostuuid(id.as_mut_ptr(), &wait) } == 0).then_some(id)
+    }
+
+    fn cipher(machine: &[u8; 16]) -> ChaCha20Poly1305 {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::new().chain_update(b"RustCord saved login 1").chain_update(machine).finalize();
+        ChaCha20Poly1305::new(&key)
+    }
+
+    pub fn write(file: &Path, machine: &[u8; 16], id: Id, token: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let nonce: [u8; NONCE] = rand::random();
+        let sealed = cipher(machine)
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: token.as_bytes(), aad: &id.0.to_le_bytes() })
+            .map_err(|_| std::io::Error::other("couldn't encrypt it"))?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Written whole then renamed, and nobody else's to read from the start.
+        let tmp = file.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&tmp)?;
+        out.write_all(&nonce)?;
+        out.write_all(&sealed)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, file)
+    }
+
+    pub fn read(file: &Path, machine: &[u8; 16], id: Id) -> Option<String> {
+        let bytes = std::fs::read(file).ok()?;
+        let (nonce, sealed) = bytes.split_at_checked(NONCE)?;
+        let token = cipher(machine).decrypt(Nonce::from_slice(nonce), Payload { msg: sealed, aad: &id.0.to_le_bytes() }).ok()?;
+        String::from_utf8(token).ok()
+    }
+
+    #[test]
+    fn a_login_is_read_back_on_the_same_mac_only() {
+        let file = std::env::temp_dir().join(format!("rustcord-login-{}", std::process::id())).join("login");
+        write(&file, &[1; 16], Id(7), "old").unwrap();
+        write(&file, &[1; 16], Id(7), "a token").unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"a token"));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&file).unwrap()) & 0o777, 0o600);
+        let found = [read(&file, &[1; 16], Id(7)), read(&file, &[2; 16], Id(7)), read(&file, &[1; 16], Id(8))];
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        assert_eq!(found, [Some("a token".to_string()), None, None]);
+    }
+}
+
 /// The saved token of this account.
 pub fn token(id: Id) -> Option<String> {
     read_token(id).ok().flatten()
@@ -88,9 +172,18 @@ pub fn token(id: Id) -> Option<String> {
 /// has none, `Err` when it couldn't be read just now (locked, or its service
 /// not answering), which says nothing about whether the login is still there.
 pub fn read_token(id: Id) -> Result<Option<String>, keyring::Error> {
+    #[cfg(target_os = "macos")]
+    if let Some(token) = login_file::path(id).zip(login_file::machine()).and_then(|(file, mac)| login_file::read(&file, &mac, id)) {
+        return Ok(Some(token));
+    }
     let entry = keyring::Entry::new(SERVICE, &entry_name(id))?;
     match entry.get_password() {
-        Ok(token) => Ok(Some(token)),
+        Ok(token) => {
+            // (Saved by a version that used the Keychain: that was the last time it is asked.)
+            #[cfg(target_os = "macos")]
+            store_token(id, &token);
+            Ok(Some(token))
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e),
     }
@@ -99,6 +192,13 @@ pub fn read_token(id: Id) -> Result<Option<String>, keyring::Error> {
 /// Keep this account's token for next time; false (and logged) when the OS
 /// credential store won't keep it.
 fn store_token(id: Id, token: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some((file, mac)) = login_file::path(id).zip(login_file::machine()) {
+        match login_file::write(&file, &mac, id, token) {
+            Ok(()) => return true,
+            Err(e) => log::warn!("accounts: couldn't write the login's file ({e}); keeping it in the Keychain"),
+        }
+    }
     match entry(&entry_name(id)).ok_or(keyring::Error::NoEntry).and_then(|e| e.set_password(token)) {
         Ok(()) => true,
         Err(e) => {
@@ -164,10 +264,26 @@ impl Saved {
         let Some(dir) = crate::paths::config_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let tmp = dir.join("accounts.json.tmp");
+            // A name of this process's own: two windows may save at once.
+            let tmp = dir.join(format!("accounts.{}.json.tmp", std::process::id()));
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, dir.join(FILE));
             }
+        }
+    }
+
+    /// The accounts saved on disk, when the file is there.
+    fn read_disk() -> Option<Self> {
+        let dir = crate::paths::config_dir()?;
+        let bytes = std::fs::read(dir.join(FILE)).ok()?;
+        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// Take up what another window saved since this one last wrote: two
+    /// windows share the file, so each change starts from the disk's copy.
+    fn refresh(&mut self) {
+        if let Some(disk) = Self::read_disk() {
+            *self = disk;
         }
     }
 
@@ -184,6 +300,7 @@ impl Saved {
     /// lasts only until RustCord closes.
     pub fn add(&mut self, id: Id, token: &str) -> bool {
         let kept = store_token(id, token);
+        self.refresh();
         if self.get(id).is_none() {
             self.list.push(Account { id, ..Default::default() });
         }
@@ -193,6 +310,7 @@ impl Saved {
     }
 
     pub fn set_active(&mut self, id: Id) {
+        self.refresh();
         if self.active != Some(id) {
             self.active = Some(id);
             self.save();
@@ -201,6 +319,7 @@ impl Saved {
 
     /// Keep the switcher's names and avatar as READY has them now.
     pub fn update(&mut self, me: &User) {
+        self.refresh();
         let Some(a) = self.list.iter_mut().find(|a| a.id == me.id) else { return };
         if a.username != me.username || a.global_name != me.global_name || a.avatar != me.avatar {
             a.username = me.username.clone();
@@ -234,6 +353,7 @@ impl Saved {
             crate::cache::remove_tree(&dir);
         }
         crate::cache::forget_account(id);
+        self.refresh();
         self.list.retain(|a| a.id != id);
         if self.active == Some(id) {
             self.active = None;

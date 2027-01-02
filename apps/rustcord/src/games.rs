@@ -188,7 +188,13 @@ pub fn window_pid(source_id: &str) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn window_pid(source_id: &str) -> Option<u32> {
+    let id = source_id.strip_prefix("window:")?.parse().ok()?;
+    macvideo::window::owner(id)?.try_into().ok()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn window_pid(_: &str) -> Option<u32> {
     None
 }

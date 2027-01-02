@@ -224,7 +224,16 @@ A copy from a package manager is updated by the package manager instead of by Ru
 ### 🍎 macOS (experimental)
 
 One app for Apple Silicon and Intel Macs: macOS 10.15 (Catalina) or newer on Intel Macs,
-macOS 11 or newer on Apple Silicon.
+macOS 11 or newer on Apple Silicon. On 10.15 it doesn't
+update itself, and WebM videos open in the browser. The Go Live window's
+Applications tab shares one application's window, with that application's sound only, and never shows
+what is in front of it; Entire Screen shares everything. To share
+sound, press **Add Sound Device** in the Go Live window (or Settings → Voice & Video →
+Streaming) once: macOS lets no program listen to the others by itself, so RustCord brings a sound
+device of its own (`crates/stream-sound-driver`), and macOS asks for your password to add it.
+While you stream, RustCord passes the Mac's sound on to your speakers, leaves its own (the call)
+out of the stream, and puts everything back afterwards. Options → Stream Audio picks the
+applications that are heard, Stream Volume how loud, and the same page removes the device again.
 
 #### Step 1 — Install RustCord
 
@@ -251,12 +260,14 @@ xattr -dr com.apple.quarantine /Applications/RustCord.app
 
 #### Good to know
 
-- After an update macOS may ask whether RustCord can use its saved login in your Keychain:
-  **Always Allow**. It asks for the microphone in your first call.
-- **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Go Live
-  screen sharing, video attachments and desktop notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
+- Updates and new installers keep your settings and your login: both are in
+  `~/Library/Application Support/dev.RustCord.RustCord`. RustCord asks for the microphone in your
+  first call.
+- **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Desktop
+  notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
   macOS** (macOS asks for camera access the first time). The game overlay is new on macOS: turn it
-  on in **Settings → Game Overlay**.
+  on and off in **Settings → Game Overlay** or, from anywhere, with Ctrl + Shift + O. Off, none of it
+  runs.
 - macOS support is still new, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
 
 <a id="highlights"></a>
@@ -402,7 +413,7 @@ cargo build --release                 # the program: target/release/rustcord
 sh packaging/linux/package.sh         # dist/RustCord-<version>-linux-x86_64.tar.gz
 ```
 
-`.github/workflows/linux.yml` is the exact recipe GitHub uses for the releases, on Ubuntu 22.04.
+GitHub no longer builds or tests RustCord for Linux.
 
 </details>
 
@@ -492,7 +503,19 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Discord's message menu and hover toolbar (hold Shift for its extra buttons and a Delete that
   doesn't ask), the red NEW line and the "new messages since…" bar
 - Inbox (Ctrl + I): Unreads, Mentions, Bookmarks, Reminders and Scheduled messages
-- Videos play in the chat; Discord's media viewer, text-file previews and sensitive-media filters
+- Nitro features without Nitro, always on (from Vencord's FakeNitro): every Go Live resolution and
+  frame rate (Discord still sets the bitrate), and server emoji and stickers anywhere, sent as links
+  to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be). Such links are
+  drawn as the real thing; others see links. Settings → Messaging Permissions → Nitro Features
+- Videos play in the chat, at 0.25× to 3× speed, looped or picture by picture (Space, arrows, J / K / L,
+  `,` / `.` and `<` / `>` in full screen), and save as they are, as a GIF or WAV, and on macOS also as
+  MP4, a smaller MP4, MOV or M4A; text-file previews and sensitive-media filters
+- Discord's media viewer, with zoom: the wheel or a pinch zooms where the pointer is, dragging a box
+  zooms to that part, and pictures can be turned and mirrored
+- Search Everywhere (Ctrl/⌘ + Shift + F, or the magnifier in the title bar): messages, channels, people
+  and servers at once as you type, in the servers, channels (right-click a server) and DMs you pick;
+  only media, links, files or audio, only from the days picked in a calendar, starting at the latest
+  or the first message, page by page or by scrolling on
 - Search with Discord's Filters window, sort, history and DM search; keyboard navigation of
   messages (Tab in the message box) and Discord's shortcuts (Ctrl + / lists them)
 - Forum channels, threads and the Threads list
@@ -508,7 +531,7 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Favorites, Stage channels, Discover, Events, Server and Channel Settings (with Discord's Server
   Profile page: traits, games and the server's card as it will look), Mod View, onboarding,
   membership applications, and apps: the App Directory and apps' commands in message and user menus
-- Several accounts: Switch Accounts in the account menu
+- Several accounts: Switch Accounts in the account menu, or open a new window (tray menu or Manage Accounts) to run two accounts at once
 - DMs and group DMs, unread state and mention badges synced with Discord
 - Friends page (online, all, pending, blocked), quick switcher, invites, muting and notification levels
 - Remembers where you were in every server and chat, also after a restart
@@ -597,7 +620,7 @@ native hooks at the same points instead, and popular plugins are ported to them 
 
 | Plugin | Vencord equivalent | What it does |
 | --- | --- | --- |
-| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history. Ignore lists for users, channels and servers. |
+| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history; kept across restarts. Ignore lists for users, channels and servers. |
 | ClearURLs | ClearURLs | Strips tracking parameters (`utm_*`, `fbclid`, `si`, Amazon `/ref=`, …) from links before they're sent. Custom rules supported. |
 | MessageSelect | (none) | Hold Ctrl + Shift and click messages to check them off, then Ctrl + C copies them all; Esc clears. |
 | SilentTyping | SilentTyping | Others don't see "is typing…" from you. |
@@ -627,7 +650,6 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | NoPendingCount | NoPendingCount | No count badges for incoming friend requests and message requests (each can be kept). |
 | BetterGifPicker | BetterGifPicker | The GIF picker opens on your favourite GIFs instead of the trending page. |
 | ShowHiddenChannels | ShowHiddenChannels | Channels you can't see stay in the channel list with a lock; opening one shows a lock screen. Only what Discord already sent is used, nothing is fetched. |
-| FakeNitro | FakeNitro | Server emoji and stickers you can't use go out as links to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be faked), and such links are drawn as the real thing. Every Go Live resolution and frame rate can be picked; Discord still sets the bitrate. Others see links. |
 | CompressToFit | (none) | A file over your upload limit (10 MB without Nitro, more with Nitro or in a boosted server) is compressed on your PC to fit before it is sent, with a Cancel button: still pictures become JPEGs (transparent parts turn white) and, on Windows, videos become MP4s through Windows' own codecs. The file on disk stays as it is. |
 | OpenInApp | OpenInApp | Spotify, Steam and TIDAL links open in their apps when those are installed, each with its own switch. A middle click still opens the browser. |
 | StaffTag | (none) | A crown beside the names of a server's owner, administrators and moderators, and of a thread's or group's owner, in their role's colour; which, in the tooltip. |
@@ -781,16 +803,17 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   shown in an embedded browser (WebView2 on Windows, WebKitGTK on Linux, WebKit on macOS) and
   closed as soon as you're in. What the page asks of Discord's API, RustCord sends for it on
   its own connection, so the session token goes straight to RustCord and never to the page.
-  RustCord keeps it in Windows Credential Manager, your Linux desktop's keyring or the macOS
-  Keychain, and only ever sends it to discord.com.
+  RustCord keeps it in Windows Credential Manager, your Linux desktop's keyring or, on macOS, a
+  file only your user can read, encrypted for that Mac, and only ever sends it to discord.com.
 - **No telemetry:** RustCord sends none and doesn't call Discord's tracking endpoints.
 - **Blending in:** it presents itself to Discord as Discord's own web client, and paces its
   requests like it, because clients that stand out risk being flagged by Discord's anti-spam.
   That includes your PC's language and time zone, which Discord's login page sends anyway: a
   login that changes them a second after sign-in is one Discord ends.
 - **Local data:** so your account opens instantly, a snapshot of it (servers, channels, DMs,
-  friends, read states; never the token) and the newest messages of recently opened channels
-  are kept in `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
+  friends, read states; never the token), the newest messages of recently opened channels, and
+  the deleted messages and edit histories MessageLogger keeps are kept in
+  `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
   you log out. On Linux they're in `~/.cache/rustcord`, on macOS in
   `~/Library/Caches/dev.RustCord.RustCord`, in a folder only your user can open, but not
   encrypted there yet.
@@ -892,7 +915,7 @@ rustcord-uninstall.exe /S [--delete-data]
 | `apps/setup` | The Windows installer and uninstaller |
 | `packaging/linux` | The Linux package: desktop entry, install script, packing script |
 | `packaging/macos` | The macOS app bundle and .dmg, and the smoke test GitHub runs on it |
-| `packaging/winget`, `bucket` | The winget manifests and the Scoop bucket, which `package-managers.yml` brings up to date for every release |
+| `packaging/winget`, `bucket` | The winget manifests and the Scoop bucket (for Windows, no longer kept up to date) |
 | `crates/discord` | Discord's data models, REST client with rate-limit pacing, gateway |
 | `crates/voice` | Voice calls, camera and Go Live, with end-to-end encryption |
 | `crates/rencord` | Plugin API, built-in plugins and the theme translator |
@@ -915,7 +938,8 @@ and no automation. It can't make guarantees, though.
 <summary><b>Is my token safe?</b></summary>
 
 You log in on Discord's own page. RustCord stores the token in Windows Credential Manager (on
-Linux, your desktop's keyring; on macOS, the Keychain), sends
+Linux, your desktop's keyring; on macOS, an encrypted file only
+your user can read), sends
 it only to discord.com, never writes it to its logs or cache, and has no server of its own that
 ever sees it.
 

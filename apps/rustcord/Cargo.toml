@@ -73,6 +73,8 @@ whatlang = "0.18"
 zstd = { version = "0.14", default-features = false }
 # The update key's signature on installers (src/updater.rs); already in the
 # build through the voice crate's MLS.
+# The saved login's file on macOS (src/accounts.rs); in the build through the voice crate.
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 
@@ -118,6 +120,8 @@ spellbook = "0.4"
 # The embedded web pages are WebKitGTK views there: GTK is started and pumped
 # by src/linux.rs. The version wry 0.57 uses.
 gtk = "0.18"
+# (An embed's player is handed its page with an address: src/embed_view.rs.)
+webkit2gtk = "2.0"
 # The window's X connection and winit's Xlib error hook (src/linux.rs): the
 # versions eframe 0.29 uses.
 winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06"] }
@@ -127,13 +131,15 @@ raw-window-handle = "0.6"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Videos and GIF clips (src/video_player.rs, src/video.rs).
+macvideo = { path = "../../crates/macvideo" }
 # The Process Viewer's memory and processor figures (src/diagnostics.rs), and
 # clips' frames in memory of their own (src/video.rs).
 libc = "0.2"
 # The Dock icon's unread badge and the Edit menu (src/tray.rs), at the
 # versions wry already uses.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSRange", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSRange", "NSURL"] }
 # (and the spell checker, src/spellcheck.rs, and the game overlay's panels,
 # src/overlay/mac.rs)
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSColor", "NSCursor", "NSDockTile", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSSpellChecker", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }

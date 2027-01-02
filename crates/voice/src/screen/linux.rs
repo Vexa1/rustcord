@@ -37,7 +37,7 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(500);
 /// A capture or encoder that shows nothing for this long gives way to the next one.
 const START_DEADLINE: Duration = Duration::from_secs(15);
 /// The preview branch closes once the application stopped asking for pictures this long ago.
-const PREVIEW_IDLE: Duration = Duration::from_secs(1);
+const PREVIEW_IDLE: Duration = super::PREVIEW_IDLE;
 /// How long a camera that can't be read yet is asked again: a preview that just closed, or
 /// the last capture of it, can need a moment to let go.
 const CAMERA_BUSY: Duration = Duration::from_secs(2);
@@ -887,14 +887,16 @@ async fn capture_target(
             if preview_wanted.load(Ordering::Acquire) {
                 last_wanted = now;
             }
-            let open = first_preview.is_some() || now.duration_since(last_wanted) < PREVIEW_IDLE;
+            let watched = now.duration_since(last_wanted) < PREVIEW_IDLE;
+            let open = first_preview.is_some() || watched;
             if open != preview_open {
                 preview_open = open;
                 pipeline.set_preview_open(open);
             }
             if let Some(sample) = pipeline.preview.try_pull_sample(gst::ClockTime::ZERO) {
                 first_preview = None;
-                if preview_wanted.swap(false, Ordering::AcqRel) {
+                if watched {
+                    preview_wanted.store(false, Ordering::Release);
                     let picture = capture::Preview::of(&sample, settings)?;
                     let mut filled = Ok(());
                     session

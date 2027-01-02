@@ -8,9 +8,13 @@ use crate::backend::Command;
 use eframe::egui::{self, vec2, Align2, Color32, Frame, Order, RichText, Sense};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The camera glyph (Segoe icons' "Video").
 pub const CAMERA: &str = "\u{E714}";
+
+/// How long the full screen waits for a picture that went away.
+const PICTURE_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct CameraState {
@@ -39,6 +43,8 @@ pub struct CameraState {
     pub focused: Option<discord::model::Id>,
     /// The stage's picture (that camera, or your own stream) fills the screen.
     pub fullscreen: bool,
+    /// Since when there is nothing to fill it with.
+    picture_gone: Option<Instant>,
 }
 
 impl CameraState {
@@ -418,23 +424,37 @@ impl RustCord {
             return;
         }
         let tex = if self.golive_ui.own_stage { self.own_stream_texture(ctx) } else { self.camera.focused.and_then(|u| self.camera_picture(ctx, u)) };
-        let mut leave = tex.is_none() || ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if let Some(tex) = tex {
-            let screen = ctx.screen_rect();
-            egui::Area::new(egui::Id::new("camera_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        // (A picture is gone for a moment whenever a camera starts anew or changes its size:
+        // the window doesn't go there and back for that.)
+        let there = if self.golive_ui.own_stage { self.go_live.is_some() } else { self.camera.focused.is_some() };
+        let gone = match &tex {
+            Some(_) => {
+                self.camera.picture_gone = None;
+                false
+            }
+            None => {
+                ctx.request_repaint_after(PICTURE_PATIENCE / 4);
+                self.camera.picture_gone.get_or_insert_with(Instant::now).elapsed() >= PICTURE_PATIENCE
+            }
+        };
+        let mut leave = !there || gone || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("camera_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            if let Some(tex) = tex {
                 let video = crate::golive::fit(r, tex.size_vec2().x, tex.size_vec2().y);
                 egui::Image::new((tex.id(), video.size())).paint_at(ui, video);
-                if ui.rect_contains_pointer(r) {
-                    ui.painter().text(egui::pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, crate::i18n::tr("Esc to exit full screen"), egui::FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
-                }
-                leave |= resp.double_clicked();
-            });
-        }
+            }
+            if ui.rect_contains_pointer(r) {
+                ui.painter().text(egui::pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, crate::i18n::tr("Esc to exit full screen"), egui::FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
+            }
+            leave |= resp.double_clicked();
+        });
         if leave {
             self.camera.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.camera.picture_gone = None;
+            self.set_call_fullscreen(false);
         }
     }
 }

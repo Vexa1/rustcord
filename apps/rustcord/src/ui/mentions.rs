@@ -362,28 +362,46 @@ fn name_mentions(content: &str, mut name: impl FnMut(char, Id) -> Option<String>
     out
 }
 
+/// How well any of `names` fits `q` (lower case): 0 starts with it, 1 has it.
+/// Asked of every member at every letter, so it copies no plain name.
+pub(super) fn name_rank(names: &[&str], q: &str) -> Option<u8> {
+    let rank = |name: &str| -> Option<u8> {
+        if !name.is_ascii() {
+            let name = name.to_lowercase();
+            return if name.starts_with(q) { Some(0) } else { name.contains(q).then_some(1) };
+        }
+        let (name, q) = (name.as_bytes(), q.as_bytes());
+        if q.is_empty() {
+            return Some(0);
+        }
+        let at = name.windows(q.len()).position(|part| part.eq_ignore_ascii_case(q))?;
+        Some(u8::from(at > 0))
+    };
+    names.iter().filter_map(|name| rank(name)).min()
+}
+
 impl RustCord {
     /// Everyone RustCord knows who can be mentioned in a channel, most recent
     /// speakers first: (user, server nickname).
-    pub(super) fn mention_pool(&self, ch: Id) -> Vec<(User, Option<String>)> {
+    pub(super) fn mention_pool(&self, ch: Id) -> Vec<(&User, Option<&str>)> {
         let Some(channel) = self.store.channels.get(&ch) else { return Vec::new() };
         let mut seen: HashSet<Id> = HashSet::new();
-        let mut out: Vec<(User, Option<String>)> = Vec::new();
+        let mut out: Vec<(&User, Option<&str>)> = Vec::new();
         let Some(guild) = channel.guild_id else {
             for u in channel.recipients.iter().chain(self.store.me.as_ref()) {
                 if seen.insert(u.id) {
-                    out.push((u.clone(), None));
+                    out.push((u, None));
                 }
             }
             return out;
         };
-        let nick = |id: Id| self.store.members.get(&(guild, id)).and_then(|m| m.nick.clone());
+        let nick = |id: Id| self.store.members.get(&(guild, id)).and_then(|m| m.nick.as_deref());
         if let Some(cm) = self.store.messages.get(&ch) {
             // (Webhooks post under made-up users: nobody to mention.)
             for m in cm.list.iter().rev().filter(|m| m.webhook_id.is_none()) {
                 if seen.insert(m.author.id) {
-                    let n = nick(m.author.id).or_else(|| m.member.as_ref().and_then(|p| p.nick.clone()));
-                    out.push((m.author.clone(), n));
+                    let n = nick(m.author.id).or_else(|| m.member.as_ref().and_then(|p| p.nick.as_deref()));
+                    out.push((&m.author, n));
                 }
             }
         }
@@ -391,7 +409,7 @@ impl RustCord {
             for item in list.items.iter().flatten() {
                 if let ListItem::Member { user, nick, .. } = item {
                     if seen.insert(user.id) {
-                        out.push((user.clone(), nick.clone()));
+                        out.push((user, nick.as_deref()));
                     }
                 }
             }
@@ -400,7 +418,7 @@ impl RustCord {
             if *g == guild && !seen.contains(uid) {
                 if let Some(u) = self.store.users.get(uid) {
                     seen.insert(*uid);
-                    out.push((u.clone(), info.nick.clone()));
+                    out.push((u, info.nick.as_deref()));
                 }
             }
         }
@@ -568,26 +586,17 @@ impl RustCord {
         }
         let Some(channel) = self.store.channels.get(&ch) else { return Vec::new() };
         let q = query.to_lowercase();
-        let rank = |names: &[&str]| -> Option<u8> {
-            let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
-            if lower.iter().any(|n| n.starts_with(&q)) {
-                Some(0)
-            } else if lower.iter().any(|n| n.contains(&q)) {
-                Some(1)
-            } else {
-                None
-            }
-        };
-        let mut users: Vec<(u8, User, Option<String>)> = self
+        let rank = |names: &[&str]| name_rank(names, &q);
+        let mut users: Vec<(u8, &User, Option<&str>)> = self
             .mention_pool(ch)
             .into_iter()
             .filter_map(|(u, nick)| {
-                let r = rank(&[u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.as_deref().unwrap_or("")])?;
+                let r = rank(&[u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.unwrap_or("")])?;
                 Some((r, u, nick))
             })
             .collect();
         users.sort_by_key(|(r, _, _)| *r);
-        let mut out: Vec<Entry> = users.into_iter().take(MAX_MEMBERS).map(|(_, user, nick)| Entry::User { user, nick }).collect();
+        let mut out: Vec<Entry> = users.into_iter().take(MAX_MEMBERS).map(|(_, user, nick)| Entry::User { user: user.clone(), nick: nick.map(str::to_string) }).collect();
 
         let everyone = match channel.guild_id {
             Some(_) => self.store.channel_perms(channel).map_or(true, |p| p & MENTION_EVERYONE != 0),
@@ -639,7 +648,7 @@ impl RustCord {
     /// What someone picked for a command's text option goes in as (as in the
     /// message box: [`user_insert`]), with a space after it.
     pub(super) fn picked_person(&mut self, id: Id, ch: Id) -> Option<String> {
-        let (user, nick) = self.mention_pool(ch).into_iter().find(|(u, _)| u.id == id)?;
+        let (user, nick) = self.mention_pool(ch).into_iter().find(|(u, _)| u.id == id).map(|(u, nick)| (u.clone(), nick.map(str::to_string)))?;
         Some(user_insert(&user, nick.as_deref(), &mut self.compose.picked))
     }
 
@@ -682,12 +691,16 @@ impl RustCord {
         // Display names first (those only one person has): a username as
         // long wins over one (the last of equal length does), and so does
         // everything below.
-        let shown: Vec<String> = pool.iter().map(|(u, nick)| shown_name(u, nick.as_deref()).to_lowercase()).collect();
+        let shown: Vec<String> = pool.iter().map(|(u, nick)| shown_name(u, *nick).to_lowercase()).collect();
+        let mut having: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(shown.len());
+        for name in &shown {
+            *having.entry(name).or_default() += 1;
+        }
         let mut names: Vec<(String, String)> = pool
             .iter()
             .zip(&shown)
-            .filter(|(_, s)| shown.iter().filter(|o| o == s).count() == 1)
-            .map(|((u, nick), _)| (shown_name(u, nick.as_deref()), format!("<@{}>", u.id)))
+            .filter(|(_, s)| having.get(s.as_str()) == Some(&1))
+            .map(|((u, nick), _)| (shown_name(u, *nick), format!("<@{}>", u.id)))
             .collect();
         names.extend(pool.iter().map(|(u, _)| (user_tag(u), format!("<@{}>", u.id))));
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g));
@@ -714,7 +727,9 @@ impl RustCord {
         if !content.contains("<@") && !content.contains("<#") {
             return content.to_string();
         }
-        let pool = self.mention_pool(ch);
+        // (Copied: the names picked change meanwhile. Only who is mentioned.)
+        let pool: Vec<(User, Option<String>)> =
+            self.mention_pool(ch).into_iter().filter(|(u, _)| content.contains(&u.id.to_string())).map(|(u, nick)| (u.clone(), nick.map(str::to_string))).collect();
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g));
         let roles: Vec<(Id, String, u32)> = guild.map(|g| g.guild.roles.iter().map(|r| (r.id, r.name.clone(), r.color)).collect()).unwrap_or_default();
         let channels: Vec<(Id, String)> = self.channel_pool(ch).iter().map(|c| (c.id, c.name.clone().unwrap_or_default())).collect();

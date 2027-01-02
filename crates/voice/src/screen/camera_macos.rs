@@ -1,11 +1,11 @@
 // RustCord addition (not from Serein); MIT OR Apache-2.0 like the rest of the crate.
 //! Experimental webcam capture on macOS: an AVFoundation capture session whose video
-//! output hands over top-down BGRA pictures, fed into the same queue as on Windows so the
-//! encoder, preview and pacing are shared. Off until Settings → Experimental turns it on.
+//! output hands over pictures in the stream's size and colours, in memory the encoder and
+//! the graphics card share (see `screen/macos.rs`). Off until Settings → Experimental turns it on.
 // FFI: the AVFoundation and Core Video calls are unsafe, each block states what it relies on.
 #![allow(unsafe_code)]
 
-use super::{MAX_RAW_BYTES, RawFrame};
+use macvideo::PixelBuffer;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::{
@@ -22,10 +22,8 @@ use objc2_av_foundation::{
 };
 use objc2_core_media::{CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+    kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber,
@@ -35,9 +33,8 @@ use std::{
     ffi::{CStr, c_char, c_void},
     ptr::NonNull,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError},
     },
     time::Duration,
 };
@@ -47,6 +44,9 @@ pub(super) const OPEN_FAILED: &str = "The camera could not be opened; another ap
 pub(super) const NOT_FOUND: &str = "The selected camera is not connected";
 const DENIED: &str =
     "RustCord may not use the camera: allow it in System Settings → Privacy & Security → Camera";
+/// The same before macOS 13, whose settings are called differently.
+const DENIED_OLDER: &str =
+    "RustCord may not use the camera: allow it in System Preferences → Security & Privacy → Privacy → Camera";
 /// Camera types macOS 14 added: USB cameras, an iPhone (Continuity Camera), and its Desk View.
 const NEWER_TYPES: [&CStr; 3] = [
     c"AVCaptureDeviceTypeExternal",
@@ -62,12 +62,10 @@ pub(crate) struct Device {
 }
 
 pub(crate) struct Outputs {
-    pub frames: SyncSender<RawFrame>,
-    pub recycle: Receiver<Vec<u8>>,
+    /// Called with every picture, on the camera's own thread.
+    pub deliver: Box<dyn Fn(PixelBuffer) + Send + Sync>,
     /// Set when the camera fails or is unplugged.
     pub stop: Arc<AtomicBool>,
-    /// A picture the encoder has not taken yet; newer ones are skipped meanwhile.
-    pub pending: Arc<AtomicBool>,
     /// The worker's cancellation.
     pub cancel: Arc<AtomicBool>,
 }
@@ -96,7 +94,7 @@ pub(crate) fn size(id: u64, want: (u32, u32)) -> Result<(u32, u32), &'static str
 fn video_devices() -> Result<Retained<NSArray<AVCaptureDevice>>, &'static str> {
     // SAFETY: An immutable framework constant.
     let video = unsafe { AVMediaTypeVideo }.ok_or(UNAVAILABLE)?;
-    if !at_least_macos_14() {
+    if !at_least_macos(14) {
         // Before macOS 14 the discovery session can't name USB cameras without a type
         // Apple has since deprecated; this lists every video device on those versions.
         // SAFETY: A class method with a valid media type.
@@ -119,9 +117,9 @@ fn video_devices() -> Result<Retained<NSArray<AVCaptureDevice>>, &'static str> {
     Ok(unsafe { session.devices() })
 }
 
-fn at_least_macos_14() -> bool {
+pub(super) fn at_least_macos(version: isize) -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
-        majorVersion: 14,
+        majorVersion: version,
         minorVersion: 0,
         patchVersion: 0,
     })
@@ -158,7 +156,7 @@ type Format = (Retained<AVCaptureDeviceFormat>, (u32, u32));
 /// The device's largest picture size that fits `want`, preferring sizes it delivers at
 /// 30 pictures a second (a USB 2 webcam lists some uncompressed sizes at 5 or 10), else
 /// its smallest: the encoder scales into the stream's size either way. Any pixel format
-/// will do, the output converts to BGRA.
+/// will do, the output converts it.
 fn best_format(device: &AVCaptureDevice, (want_width, want_height): (u32, u32)) -> Option<Format> {
     // Ranked by (reaches 30 pictures a second, area).
     let mut fits: Option<((bool, u64), Format)> = None;
@@ -203,6 +201,7 @@ fn best_format(device: &AVCaptureDevice, (want_width, want_height): (u32, u32)) 
 /// Camera access: asks the first time (macOS shows its own question), and waits for the
 /// answer while the camera is still wanted.
 fn authorize(cancel: &AtomicBool) -> Result<(), &'static str> {
+    let denied = if at_least_macos(13) { DENIED } else { DENIED_OLDER };
     // SAFETY: An immutable framework constant.
     let video = unsafe { AVMediaTypeVideo }.ok_or(UNAVAILABLE)?;
     // SAFETY: A class method with a valid media type.
@@ -220,98 +219,38 @@ fn authorize(cancel: &AtomicBool) -> Result<(), &'static str> {
             loop {
                 match answer.recv_timeout(Duration::from_millis(200)) {
                     Ok(true) => return Ok(()),
-                    Ok(false) => return Err(DENIED),
-                    Err(_) if cancel.load(Ordering::Acquire) => return Err(DENIED),
+                    Ok(false) => return Err(denied),
+                    Err(_) if cancel.load(Ordering::Acquire) => return Err(denied),
                     Err(_) => {}
                 }
             }
         }
-        _ => Err(DENIED),
+        _ => Err(denied),
     }
 }
 
 /// What the capture queue needs to hand pictures over.
 struct Delivery {
-    frames: SyncSender<RawFrame>,
-    recycle: Mutex<Receiver<Vec<u8>>>,
+    deliver: Box<dyn Fn(PixelBuffer) + Send + Sync>,
     stop: Arc<AtomicBool>,
-    pending: Arc<AtomicBool>,
 }
 
 impl Delivery {
     fn deliver(&self, sample: &CMSampleBuffer) {
-        if self.stop.load(Ordering::Acquire) || self.pending.swap(true, Ordering::AcqRel) {
+        if self.stop.load(Ordering::Acquire) {
             return;
         }
-        let mut data = self
-            .recycle
-            .lock()
-            .ok()
-            .and_then(|recycle| recycle.try_recv().ok())
-            .unwrap_or_default();
-        // SAFETY: AVFoundation's sample for the duration of the callback.
-        let Some((width, height)) = (unsafe { copy(sample, &mut data) }) else {
-            self.pending.store(false, Ordering::Release);
-            return;
+        // SAFETY: AVFoundation's sample for the duration of the callback, and its picture,
+        // which is finished.
+        let picture = unsafe {
+            sample
+                .image_buffer()
+                .map(|image| PixelBuffer::from_raw((&raw const *image).cast()))
         };
-        let frame = RawFrame {
-            width,
-            height,
-            stride: width as usize * 4,
-            data,
-        };
-        match self.frames.try_send(frame) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => self.pending.store(false, Ordering::Release),
+        if let Some(picture) = picture {
+            (self.deliver)(picture);
         }
     }
-}
-
-/// Copy the sample's BGRA picture into `data` without its row padding.
-///
-/// # Safety
-/// `sample` must be a valid sample buffer for the duration of the call.
-unsafe fn copy(sample: &CMSampleBuffer, data: &mut Vec<u8>) -> Option<(u32, u32)> {
-    // SAFETY: The caller's sample.
-    let image = unsafe { sample.image_buffer() }?;
-    if CVPixelBufferGetPixelFormatType(&image) != kCVPixelFormatType_32BGRA {
-        return None;
-    }
-    // SAFETY: A pixel buffer AVFoundation handed over; unlocked below.
-    if unsafe { CVPixelBufferLockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) }
-        != kCVReturnSuccess
-    {
-        return None;
-    }
-    let (width, height) = (
-        CVPixelBufferGetWidth(&image),
-        CVPixelBufferGetHeight(&image),
-    );
-    let (stride, base) = (
-        CVPixelBufferGetBytesPerRow(&image),
-        CVPixelBufferGetBaseAddress(&image),
-    );
-    let row = width * 4;
-    let size = u32::try_from(width).ok().zip(u32::try_from(height).ok());
-    let usable = !base.is_null()
-        && width >= 2
-        && height >= 2
-        && stride >= row
-        && row * height <= MAX_RAW_BYTES
-        && size.is_some();
-    if usable {
-        // SAFETY: While locked, the base address holds `height` rows `stride` bytes apart,
-        // the last one at least `row` bytes long.
-        let source =
-            unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * (height - 1) + row) };
-        data.resize(row * height, 0);
-        for (target, source) in data.chunks_exact_mut(row).zip(source.chunks(stride)) {
-            target.copy_from_slice(&source[..row]);
-        }
-    }
-    // SAFETY: Locked above with the same flags.
-    unsafe { CVPixelBufferUnlockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
-    size.filter(|_| usable)
 }
 
 define_class!(
@@ -420,10 +359,8 @@ impl Camera {
     /// time, after the person answers macOS's camera question.
     pub(crate) fn start(id: u64, want: (u32, u32), outputs: Outputs) -> Result<Self, &'static str> {
         let Outputs {
-            frames,
-            recycle,
+            deliver,
             stop,
-            pending,
             cancel,
         } = outputs;
         authorize(&cancel)?;
@@ -436,19 +373,24 @@ impl Camera {
             unsafe { (AVCaptureSession::new(), AVCaptureVideoDataOutput::new()) };
         let queue = DispatchQueue::new("rustcord-camera", None);
         let sink = FrameSink::new(Delivery {
-            frames,
-            recycle: Mutex::new(recycle),
+            deliver,
             stop: stop.clone(),
-            pending,
         });
-        // SAFETY: BGRA output settings; the sink and queue are kept alive by the camera; the
+        // SAFETY: Output settings Core Video defines; the sink and queue are kept alive by the camera; the
         // input and output are added only where the session accepts them.
         unsafe {
             // Toll-free bridged: a CFString is an NSString.
-            let key = &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
-            let bgra = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-            let settings =
-                NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[&*bgra as &AnyObject]);
+            let keys = [
+                &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString),
+                &*(kCVPixelBufferWidthKey as *const _ as *const NSString),
+                &*(kCVPixelBufferHeightKey as *const _ as *const NSString),
+            ];
+            let values = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, want.0, want.1]
+                .map(NSNumber::new_u32);
+            let settings = NSDictionary::<NSString, AnyObject>::from_slices(
+                &keys,
+                &[&*values[0] as &AnyObject, &*values[1], &*values[2]],
+            );
             output.setVideoSettings(Some(&settings));
             output.setAlwaysDiscardsLateVideoFrames(true);
             output.setSampleBufferDelegate_queue(
@@ -505,7 +447,7 @@ mod tests {
     fn lists_cameras_and_finds_the_newer_types() {
         assert!(devices().is_ok());
         assert_eq!(size(1, (1280, 720)).err(), Some(NOT_FOUND));
-        if at_least_macos_14() {
+        if at_least_macos(14) {
             for symbol in NEWER_TYPES {
                 assert!(device_type(symbol).is_some(), "{symbol:?} is missing");
             }

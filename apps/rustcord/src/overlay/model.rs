@@ -24,6 +24,8 @@ pub struct Model {
     pub max_users: usize,
     /// "Enable overlay clickable regions".
     pub clickable_regions: bool,
+    /// Notifications pop in and fade out.
+    pub animations: bool,
     pub voice: Option<Voice>,
     pub chat: Option<Chat>,
     /// Newest last.

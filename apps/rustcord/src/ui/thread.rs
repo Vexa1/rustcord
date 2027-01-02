@@ -552,7 +552,8 @@ impl RustCord {
                 ui.painter_at(inner).text(pos2(av.right() + 12.0, av.center().y), Align2::LEFT_CENTER, name, medium(16.0), colour);
                 ui.set_opacity(opacity);
                 if resp.clicked() || resp.secondary_clicked() {
-                    clicked = user.map(|u| (u.clone(), resp.secondary_clicked(), resp.interact_pointer_pos().unwrap_or(rect.center())));
+                    let menu = resp.secondary_clicked();
+                    clicked = user.map(|u| (u.clone(), menu, resp.interact_pointer_pos().filter(|_| menu).unwrap_or(rect.left_top())));
                 }
             }
         });
@@ -560,7 +561,7 @@ impl RustCord {
             if menu {
                 self.thread_member_menu(guild, id, user, at);
             } else {
-                self.open_profile(user, Some(guild), self.beside_member_list(at));
+                self.click_profile(user, Some(guild), self.beside_member_list(at));
             }
         }
     }

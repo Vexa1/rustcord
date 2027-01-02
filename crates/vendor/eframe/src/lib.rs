@@ -181,6 +181,11 @@ pub use native::file_storage::storage_dir;
 #[cfg(feature = "glow")]
 pub use native::DISPLAY_HZ;
 
+/// RustCord: see `native::live`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "glow")]
+pub use native::live;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;
 

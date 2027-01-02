@@ -679,6 +679,13 @@ fn clear_history_label(entry: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Where the profile of someone clicked in `clicked` (their avatar or name)
+/// opens: always the same place beside it, wherever in it the click was, so
+/// clicking again finds it uncovered and closes the card.
+pub(super) fn beside(clicked: Rect) -> egui::Pos2 {
+    clicked.right_top() + vec2(8.0, 0.0)
+}
+
 impl RustCord {
     /// (emoji, text) custom status for a user.
     /// (emoji image URL, text) of a user's custom status.
@@ -2434,6 +2441,7 @@ impl RustCord {
     pub fn profile_ui(&mut self, ctx: &egui::Context) {
         let Some(p) = &self.profile else { return };
         let (user, guild, pos, opened) = (p.user.clone(), p.guild, p.pos, p.opened_frame);
+        let user_id = user.id;
         let effect = self.want_profile_effect(user.id, guild);
         let worn_frame = self.want_profile_frame(user.id, guild);
         if Some(user.id) != self.store.me_id() && !user.bot {
@@ -2581,6 +2589,7 @@ impl RustCord {
             self.settings_open = true;
         } else if !menu_open && self.profile_more.is_none() && ((area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.profile = None;
+            crate::features::note_profile_closed(ctx, user_id);
         }
     }
 
@@ -3274,6 +3283,7 @@ impl RustCord {
             match pick {
                 super::switch_accounts::FlyoutPick::Switch(id) => self.switch_account(id),
                 super::switch_accounts::FlyoutPick::Manage => self.open_manage_accounts(),
+                super::switch_accounts::FlyoutPick::NewWindow => self.open_new_window(None),
             }
         } else if open_badges {
             self.account_menu = None;

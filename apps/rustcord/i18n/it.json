@@ -4212,7 +4212,7 @@
   "Voice disconnected: {r}": "Chat vocale disconnessa: {r}",
   "Voice message recording stopped.": "Registrazione del messaggio vocale interrotta.",
   "Voice needs a real account (this is the demo).": "La voce richiede un account reale (questa è la demo).",
-  "Voice reconnecting: the stream stopped.": "Riconnessione vocale: lo stream si è interrotto.",
+  "Voice reconnecting: the stream comes back by itself.": "Riconnessione vocale: lo stream riprenderà da solo.",
   "Voice server": "Server vocale",
   "Vote": "Vota",
   "Votes": "Voti",

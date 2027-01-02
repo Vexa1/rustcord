@@ -320,7 +320,7 @@ impl Platform for Mac {
     }
 
     fn grab_shortcut(&mut self, combo: Option<(u32, u32)>) -> bool {
-        run_on_main(move |_| hotkey::set(combo))
+        run_on_main(move |_| hotkey::set(hotkey::Which::Lock, combo))
     }
 
     fn take_keyboard(&mut self, layer: &MacLayer) -> bool {
@@ -414,6 +414,10 @@ impl Layer for MacLayer {
             self.pixels = vec![0; width * height * 4];
         }
         Some(&mut self.pixels)
+    }
+
+    fn rest(&mut self) {
+        (self.pixels, self.size) = (Vec::new(), (0, 0));
     }
 
     fn show(&mut self, screen: &Screen, rect: [i32; 4]) {
@@ -666,12 +670,37 @@ fn forward(panel: &OverlayPanel, event: &NSEvent) -> bool {
     false
 }
 
-/// The lock shortcut as a Carbon hot key, on the main thread.
+/// Whether the shortcut that turns the overlay on and off was pressed since the last call
+/// (from RustCord's frame); it is `combo` from now on.
+pub fn switched(ctx: &egui::Context, combo: Option<(u32, u32)>) -> bool {
+    thread_local! {
+        static COMBO: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    }
+    if COMBO.replace(combo) != combo {
+        let _ = WAKE.set(ctx.clone());
+        if !hotkey::set(hotkey::Which::Switch, combo) {
+            log::info!("overlay: another app holds the shortcut that turns it on");
+        }
+    }
+    hotkey::SWITCHED.swap(false, SeqCst)
+}
+
+/// The overlay's shortcuts as Carbon hot keys, on the main thread.
 mod hotkey {
-    use super::{post, Msg};
+    use super::{post, Msg, SeqCst, WAKE};
     use std::cell::Cell;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::AtomicBool;
+
+    /// The overlay's switch was pressed.
+    pub static SWITCHED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Copy)]
+    pub enum Which {
+        Lock,
+        Switch,
+    }
 
     #[repr(C)]
     struct EventTypeSpec {
@@ -693,6 +722,7 @@ mod hotkey {
         fn InstallEventHandler(target: *mut c_void, handler: Handler, count: usize, types: *const EventTypeSpec, data: *mut c_void, out: *mut *mut c_void) -> i32;
         fn RegisterEventHotKey(code: u32, modifiers: u32, id: EventHotKeyId, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
         fn UnregisterEventHotKey(key: *mut c_void) -> i32;
+        fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual_kind: *mut u32, size: usize, actual_size: *mut usize, data: *mut c_void) -> i32;
     }
 
     /// kEventClassKeyboard, kEventHotKeyPressed.
@@ -705,18 +735,31 @@ mod hotkey {
 
     thread_local! {
         static HANDLER: Cell<bool> = const { Cell::new(false) };
-        static KEY: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        static KEYS: [Cell<*mut c_void>; 2] = const { [Cell::new(ptr::null_mut()), Cell::new(ptr::null_mut())] };
     }
 
-    extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
-        post(Msg::Toggle);
+    extern "C" fn pressed(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
+        /// kEventParamDirectObject and typeEventHotKeyID.
+        const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+        const HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+        let mut id = EventHotKeyId { signature: 0, id: 0 };
+        // SAFETY: Carbon's event, and a place of the size and type asked for.
+        unsafe { GetEventParameter(event, DIRECT_OBJECT, HOT_KEY_ID, ptr::null_mut(), size_of::<EventHotKeyId>(), ptr::null_mut(), (&raw mut id).cast()) };
+        if id.id == Which::Switch as u32 {
+            SWITCHED.store(true, SeqCst);
+            if let Some(ctx) = WAKE.get() {
+                ctx.request_repaint();
+            }
+        } else {
+            post(Msg::Toggle);
+        }
         0
     }
 
-    /// Takes the shortcut (a Windows virtual key and `MOD_*`), or lets it
+    /// Takes a shortcut (a Windows virtual key and `MOD_*`), or lets it
     /// go: false when it couldn't be taken.
-    pub fn set(combo: Option<(u32, u32)>) -> bool {
-        let old = KEY.replace(ptr::null_mut());
+    pub fn set(which: Which, combo: Option<(u32, u32)>) -> bool {
+        let old = KEYS.with(|keys| keys[which as usize].replace(ptr::null_mut()));
         if !old.is_null() {
             // SAFETY: A hot key registered below.
             unsafe { UnregisterEventHotKey(old) };
@@ -737,11 +780,11 @@ mod hotkey {
                 HANDLER.set(true);
             }
             let mut key = ptr::null_mut();
-            let id = EventHotKeyId { signature: u32::from_be_bytes(*b"RCov"), id: 1 };
+            let id = EventHotKeyId { signature: u32::from_be_bytes(*b"RCov"), id: which as u32 };
             if RegisterEventHotKey(code.into(), modifiers, id, target, 0, &mut key) != 0 {
                 return false;
             }
-            KEY.set(key);
+            KEYS.with(|keys| keys[which as usize].set(key));
         }
         true
     }

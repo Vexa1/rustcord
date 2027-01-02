@@ -4198,7 +4198,7 @@
   "Voice disconnected: {r}": "Voce deconectată: {r}",
   "Voice message recording stopped.": "Înregistrarea mesajului vocal s-a oprit.",
   "Voice needs a real account (this is the demo).": "Vocea necesită un cont real (aceasta este demonstrația).",
-  "Voice reconnecting: the stream stopped.": "Vocea se reconectează: stream-ul s-a oprit.",
+  "Voice reconnecting: the stream comes back by itself.": "Vocea se reconectează: stream-ul revine de la sine.",
   "Voice server": "Server de voce",
   "Volume: {n}%": "Volum: {n}%",
   "Vote": "Votează",

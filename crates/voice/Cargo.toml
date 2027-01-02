@@ -99,6 +99,8 @@ windows-capture = "=2.0.1"
 windows-capture-d3d = { package = "windows", version = "=0.62.2", default-features = false, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# H.264 on the video hardware, screen capture, and pictures the graphics card shares.
+macvideo = { path = "../macvideo" }
 # Experimental cameras on macOS (AVFoundation). objc2, objc2-foundation, block2 and
 # dispatch2 are already in the macOS graph (cpal, the window crates); the AVFoundation,
 # Core Media and Core Video bindings are new, without build scripts.

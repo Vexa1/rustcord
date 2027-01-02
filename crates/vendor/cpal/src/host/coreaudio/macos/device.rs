@@ -222,7 +222,7 @@ enum AudioUnitMode {
     Input,
     /// HAL Output AudioUnit for output, pinned to a specific device.
     Output,
-    /// DefaultOutput AudioUnit; follows the system default output device automatically.
+    /// RustCord: HalOutput too, moved along with the default output by DefaultOutputMonitor.
     DefaultOutput,
 }
 
@@ -231,13 +231,12 @@ fn audio_unit_from_device(
     mode: AudioUnitMode,
 ) -> Result<AudioUnit, coreaudio::Error> {
     match mode {
-        AudioUnitMode::DefaultOutput => {
-            AudioUnit::new_uninitialized(coreaudio::audio_unit::IOType::DefaultOutput)
-        }
         AudioUnitMode::Input => {
             audio_unit_from_device_id_uninitialized(device.audio_device_id, true)
         }
-        AudioUnitMode::Output => {
+        // RustCord: a DefaultOutput unit follows the system's default by itself, also to where
+        // Go Live listens; DefaultOutputMonitor moves this one instead.
+        AudioUnitMode::Output | AudioUnitMode::DefaultOutput => {
             // Do not use audio_unit_from_device_id_uninitialized here: that function compares the
             // device ID against the live system default and silently switches to DefaultOutput
             // mode if they match. We explicitly pin HalOutput unit here.
@@ -803,7 +802,7 @@ impl Device {
         let inner_arc = Arc::new(Mutex::new(StreamInner {
             playing: false,
             audio_unit,
-            _device_id: self.audio_device_id,
+            device_id: self.audio_device_id,
             _loopback_device: loopback_aggregate,
         }));
         let weak_inner = Arc::downgrade(&inner_arc);
@@ -933,7 +932,7 @@ impl Device {
         let inner_arc = Arc::new(Mutex::new(StreamInner {
             playing: false,
             audio_unit,
-            _device_id: self.audio_device_id,
+            device_id: self.audio_device_id,
             _loopback_device: None,
         }));
         let weak_inner = Arc::downgrade(&inner_arc);

@@ -39,6 +39,8 @@ impl RustCord {
                 .unwrap_or(t.interactive_normal)
         };
 
+        // (Channels the same people can see share a list, and where it is scrolled to.)
+        let scroll_id = ("members", gid.0, list_id.clone());
         let list = self.store.member_lists.get(&(gid, list_id));
         let show_member_count = self.rencord.enabled("MemberCount").is_some_and(|e| e.settings.bool("memberList"));
         let platform_cfg = self
@@ -56,7 +58,7 @@ impl RustCord {
         let mut menu: Option<(User, egui::Pos2)> = None;
         let mut need_more = false;
         let mut loaded_items = 0;
-        crate::ui::scroll::vertical().id_salt(("members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
+        crate::ui::scroll::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
             // Discord: rows exactly 44 px apart, each group heading 20 px below.
             ui.spacing_mut().item_spacing.y = 0.0;
             let Some(list) = list else {
@@ -236,7 +238,7 @@ impl RustCord {
             }
         }
         if let Some((user, at)) = open {
-            self.open_profile(user, Some(gid), self.beside_member_list(at));
+            self.click_profile(user, Some(gid), self.beside_member_list(at));
         }
         if let Some((user, at)) = menu {
             self.open_member_menu(gid, user, at);
@@ -995,7 +997,7 @@ const SEARCH_MAX_RESULTS: u64 = 10_000;
 /// Discord's pager (its Paginator with 5 pages in view): Previous, the
 /// first page, a gap, the pages round this one, a gap, the last page, Next.
 /// A gap can be clicked to type a page. Returns the page picked.
-fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
+pub(super) fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
     let mut picked = None;
     let gap_id = egui::Id::new("search_pager_gap");
     let items = pager_items(page, pages);
@@ -1409,15 +1411,18 @@ fn pins_empty(ui: &mut Ui, t: &crate::style::Theme, in_dm: bool) {
 impl RustCord {
     /// Open `channel` at `msg` (Discord's "Jump"): now if the channel's
     /// messages are here, else once they've loaded.
-    pub(super) fn jump_to(&mut self, channel: Id, msg: Id) {
-        let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+    pub(crate) fn jump_to(&mut self, channel: Id, msg: Id) {
+        let Some(guild) = self.store.channels.get(&channel).map(|c| c.guild_id) else {
+            // A thread that was archived, or a DM that was closed: Discord knows it.
+            self.backend.send(crate::backend::Command::FetchChannel { channel, msg });
+            return;
+        };
         self.current_guild = guild;
         self.select_channel(Some(channel));
-        if self.store.messages.contains_key(&channel) {
-            self.jump_to_message(channel, msg, 0);
-        } else {
-            self.pending_jump = Some((channel, msg, 0));
-        }
+        // (Not to where you were in it last time.)
+        self.scroll_restore.set(None);
+        self.store.touch_messages(channel);
+        self.jump_to_message(channel, msg, 0);
     }
 }
 

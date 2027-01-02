@@ -516,25 +516,15 @@ impl RustCord {
         match field {
             Field::From | Field::Mentions => {
                 let q = q.trim_start_matches('@');
-                let rank = |u: &User, nick: &Option<String>| -> Option<u8> {
-                    let names = [Some(u.username.as_str()), u.global_name.as_deref(), nick.as_deref()];
-                    let names: Vec<String> = names.iter().flatten().map(|n| n.to_lowercase()).collect();
-                    if names.iter().any(|n| n.starts_with(q)) {
-                        Some(0)
-                    } else if names.iter().any(|n| n.contains(q)) {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                };
-                let mut users: Vec<(u8, User, Option<String>)> = self.mention_pool(f.ch).into_iter().filter_map(|(u, nick)| Some((rank(&u, &nick)?, u, nick))).collect();
+                let rank = |u: &User, nick: Option<&str>| super::super::mentions::name_rank([u.username.as_str(), u.global_name.as_deref().unwrap_or(""), nick.unwrap_or("")].as_slice(), q);
+                let mut users: Vec<(u8, &User, Option<&str>)> = self.mention_pool(f.ch).into_iter().filter_map(|(u, nick)| Some((rank(u, nick)?, u, nick))).collect();
                 users.sort_by_key(|(r, _, _)| *r);
                 users
                     .into_iter()
                     .take(MAX_OPTIONS)
                     .map(|(_, u, nick)| {
-                        let label = nick.clone().unwrap_or_else(|| u.display_name().to_string());
-                        Opt { value: u.username.clone(), label, trailing: Some(u.username.clone()), lead: Lead::Avatar(Box::new(u)) }
+                        let label = nick.unwrap_or_else(|| u.display_name()).to_string();
+                        Opt { value: u.username.clone(), label, trailing: Some(u.username.clone()), lead: Lead::Avatar(Box::new(u.clone())) }
                     })
                     .collect()
             }

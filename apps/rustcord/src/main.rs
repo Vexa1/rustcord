@@ -26,6 +26,7 @@ mod voice_call;
 mod voice_message;
 mod camera;
 mod golive;
+mod live;
 mod audio;
 mod autostart;
 mod backdrop;
@@ -47,6 +48,8 @@ mod captcha_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;
+mod stretch;
+mod video_export;
 mod video_player;
 mod net_images;
 mod overlay;
@@ -96,7 +99,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: memprof::Prof = memprof::Prof;
 
-/// Window / taskbar icon: the blurple "R" (the .exe gets it from rustcord.rc).
+/// Window / taskbar icon: the crab that's a chat bubble (the .exe gets it from rustcord.rc).
 #[cfg(not(target_os = "macos"))]
 fn app_icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
@@ -116,6 +119,12 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // The small second RustCord beside a stream with sound: it only waits.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).is_some_and(|a| a == macvideo::sound::WATCH) {
+        macvideo::sound::watch();
+        return Ok(());
+    }
     // Before anything (the log, the saved accounts) is written there.
     cache::make_folders_private();
     #[cfg(target_os = "linux")]
@@ -155,6 +164,11 @@ fn main() -> eframe::Result<()> {
     linux::init();
     diagnostics::close_other_instances();
     diagnostics::idle::start();
+    // (Left by a RustCord that was stopped in the middle of a stream.)
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none() {
+        std::thread::spawn(macvideo::sound::tidy);
+    }
     i18n::init();
     let demo = std::env::args().any(|a| a == "--demo");
     // The network thread and the saved login's session start now, while the

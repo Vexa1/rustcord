@@ -40,6 +40,8 @@ impl Textures {
             let (width, height, texels) = match &d.image {
                 ImageData::Font(f) => (f.size[0], f.size[1], Texels::Font(f.pixels.clone())),
                 ImageData::Color(c) => (c.size[0], c.size[1], Texels::Rgba(c.pixels.iter().map(|p| p.to_array()).collect())),
+                // (The overlay shows no videos.)
+                ImageData::Video(_) => continue,
             };
             match (d.pos, self.map.get_mut(id)) {
                 // A patch of an existing texture.

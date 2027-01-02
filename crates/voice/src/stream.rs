@@ -32,7 +32,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::SyncSender,
     },
     time::Duration,
@@ -83,6 +83,8 @@ const VIDEO_STALL: Duration = Duration::from_secs(1);
 /// watching, and sooner while video is stalled.
 const SINK_WANTS_INTERVAL: Duration = Duration::from_secs(5);
 const SINK_WANTS_STALLED_INTERVAL: Duration = Duration::from_secs(1);
+/// How long everyone may take to get new keys (Discord waits about two seconds for them).
+const REKEY_PATIENCE: Duration = Duration::from_secs(8);
 /// UDP receive buffer. A 1440p/4K keyframe arrives as hundreds of packets in a few
 /// milliseconds; Windows' 64 KiB default overflows whenever this media thread is briefly
 /// busy, and every kernel drop becomes a NACK, a keyframe request and, through
@@ -190,6 +192,7 @@ impl StreamAudio {
             self.clear();
             self.epoch = epoch;
         }
+        let volume = f32::from_bits(STREAM_AUDIO_VOLUME.load(Ordering::Relaxed));
         // Snapshot the queue length: a busy capture producer cannot starve signaling.
         for _ in 0..source.len().min(source.max_capacity()) {
             let Ok(chunk) = source.try_recv() else { break };
@@ -209,10 +212,17 @@ impl StreamAudio {
             let excess = (self.pending.len() + chunk.len()).saturating_sub(STREAM_AUDIO_PENDING);
             self.pending.drain(..excess);
             self.pending
-                .extend(chunk.iter().map(|sample| sample.clamp(-1.0, 1.0)));
+                .extend(chunk.iter().map(|sample| (sample * volume).clamp(-1.0, 1.0)));
         }
         self.frame()
     }
+}
+
+/// How loud your stream's sound goes out (`f32`, 1.0 unchanged).
+static STREAM_AUDIO_VOLUME: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub(crate) fn set_stream_audio_volume(volume: f32) {
+    STREAM_AUDIO_VOLUME.store(volume.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
 }
 
 fn soundshare_announcement(audio: &mut Option<StreamAudio>, ssrc: u32) -> Option<Value> {
@@ -489,7 +499,7 @@ pub(crate) async fn run_stream(
         None => (None, None),
     };
     let mut receivers = Receivers::default();
-    let mut next_keyframe = Instant::now();
+    let mut key_requests = crate::video::KeyRequests::new();
     let mut mixer = crate::stream_audio_receive::Audio::default();
     let mut sync = crate::stream_sync::Sync::default();
     let mut next_sink_wants = Instant::now();
@@ -554,7 +564,7 @@ pub(crate) async fn run_stream(
     let mut sequence = u16::from_be_bytes([random[0], random[1]]);
     let mut rtx_sequence = u16::from_be_bytes([random[2], random[3]]);
     let mut history = crate::video::History::default();
-    let mut rate = crate::video::Rate::new(
+    let mut rate = crate::video::Rate::starting(
         video
             .as_ref()
             .map_or(250_000, |video| video.settings.bit_rate()),
@@ -570,6 +580,9 @@ pub(crate) async fn run_stream(
     let mut deadline = Some(Instant::now() + Duration::from_secs(90));
     let mut announced = false;
     let mut waiting_announced = false;
+    // The keys changed for someone who came or went, and until when that may take.
+    let mut rekeyed = false;
+    let mut rekey_deadline = Instant::now();
     let mut awaiting_keyframe = true;
     let mut outgoing = crate::video::Pacer::new();
     let mut playout = crate::video_playout::Playout::default();
@@ -580,12 +593,9 @@ pub(crate) async fn run_stream(
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        // A transition must discard the rest of an access unit encrypted with the old
-        // epoch before any further packet is sent, including between paced batches.
+        // Without a key for those watching, what is left of a picture isn't sent either.
         if !announced
-            || !dave.ready
-            || dave.transitioning()
-            || !dave.session.is_ready()
+            || !dave.can_send()
             || video
                 .as_ref()
                 .is_none_or(|video| !video.ready.load(Ordering::Acquire))
@@ -594,7 +604,7 @@ pub(crate) async fn run_stream(
             history.clear();
             outgoing_keyframe = false;
         }
-        if !announced || !dave.ready || dave.transitioning() || !dave.session.is_ready() {
+        if !announced || !dave.can_send() {
             mixer.clear();
             sync.clear();
             if playout.clear() {
@@ -658,7 +668,7 @@ pub(crate) async fn run_stream(
                     None => std::future::pending().await,
                 }
             } => {
-                if !announced || !dave.ready || dave.transitioning() || encryption.is_none() {
+                if !announced || !dave.can_send() || encryption.is_none() {
                     if playout.clear() {
                         receivers.require_all_keyframes();
                     }
@@ -725,13 +735,20 @@ pub(crate) async fn run_stream(
                     emit(if waiting { StreamStatus::WaitingForPeer } else { StreamStatus::Securing });
                     waiting_announced = waiting;
                 }
-                let secure = dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering;
+                let secure = dave.can_send() && encryption.is_some() && !discovering;
                 // A rekey can begin after initial readiness cleared the allocation deadline.
                 if !secure && !waiting {
                     deadline.get_or_insert(now + Duration::from_secs(30));
                 }
                 if secure && let Some(video) = &video && let Some(target) = rate.tick_stream(now) {
                     video.bitrate.store(target, Ordering::Release);
+                }
+                // (While one is still going out, another would only stand behind it.)
+                if secure && !outgoing_keyframe && let Some(video) = &video && key_requests.due(now) {
+                    video.keyframe.store(true, Ordering::Release);
+                    if key_requests.trouble(now) {
+                        rate.struggle();
+                    }
                 }
                 if secure && !announced {
                     invalidate_stream(&mut video, &mut share_audio);
@@ -741,6 +758,8 @@ pub(crate) async fn run_stream(
                         }
                         json_send(&mut ws, video_announcement(audio_ssrc, video_ssrc, rtx_ssrc, &video.settings)).await?;
                         awaiting_keyframe = true;
+                        // (The encoder starts at the rate the packets leave at.)
+                        video.bitrate.store(rate.target, Ordering::Release);
                         video.keyframe.store(true, Ordering::Release);
                         video.ready.store(true, Ordering::Release);
                     } else {
@@ -750,7 +769,22 @@ pub(crate) async fn run_stream(
                         emit(StreamStatus::Ready);
                     }
                     announced = true;
+                    rekeyed = false;
                     deadline = None;
+                }
+                // Somebody came or went: the others' picture just goes on, and who came needs
+                // to hear what is sent, and a key frame.
+                if secure && announced && std::mem::take(&mut rekeyed) {
+                    if let Some(video) = &video {
+                        json_send(&mut ws, video_announcement(audio_ssrc, video_ssrc, rtx_ssrc, &video.settings)).await?;
+                        video.keyframe.store(true, Ordering::Release);
+                    } else {
+                        next_sink_wants = now;
+                    }
+                }
+                // Those who have the new keys drop the old ones after ten seconds.
+                if secure && dave.pending.is_some() && now >= rekey_deadline {
+                    return Err("Discord stream encryption change timed out");
                 }
                 if !secure && announced {
                     announced = false;
@@ -895,7 +929,7 @@ pub(crate) async fn run_stream(
                 if frame.data.len() > 2 * 1024 * 1024 {
                     return Err("Encoded stream frame exceeds the sharing limit");
                 }
-                let secure = announced && dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering && video.as_ref().is_some_and(|video| video.ready.load(Ordering::Acquire));
+                let secure = announced && dave.can_send() && encryption.is_some() && !discovering && video.as_ref().is_some_and(|video| video.ready.load(Ordering::Acquire));
                 if !secure {
                     stats.dropped(1);
                     awaiting_keyframe = true;
@@ -927,7 +961,7 @@ pub(crate) async fn run_stream(
                 let Some(video) = video.as_mut() else { continue };
                 let before = std::mem::replace(&mut video.settings, settings);
                 // Starts at the new quality's rate, as a new stream does.
-                rate = crate::video::Rate::new(settings.bit_rate(), Instant::now());
+                rate = crate::video::Rate::starting(settings.bit_rate(), Instant::now());
                 video.bitrate.store(rate.target, Ordering::Release);
                 if settings.audio != before.audio {
                     share_audio = share_encoder(settings.audio)?;
@@ -964,20 +998,14 @@ pub(crate) async fn run_stream(
                 }
                 let Some(crypto) = &encryption else { continue };
                 if let Some(video) = &video && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc) {
-                    if announced && dave.ready && !dave.transitioning() && video.ready.load(Ordering::Acquire) {
+                    if announced && dave.can_send() && video.ready.load(Ordering::Acquire) {
                         let now = Instant::now();
                         rate.observe(feedback.loss, feedback.bitrate);
-                        let missing = if rtx_ssrc != 0 {
-                            history.request(&feedback.nacks, now)
-                        } else {
-                            !feedback.nacks.is_empty()
-                        };
-                        if feedback.keyframe || missing {
+                        history.request(&feedback.nacks, now);
+                        // (With no way to send a packet again, a key frame has to do.)
+                        if feedback.keyframe || (rtx_ssrc == 0 && !feedback.nacks.is_empty()) {
                             stats.keyframe_request();
-                        }
-                        if (feedback.keyframe || missing) && now >= next_keyframe {
-                            video.keyframe.store(true, Ordering::Release);
-                            next_keyframe = now + Duration::from_millis(500);
+                            key_requests.request(now);
                         }
                     }
                     continue;
@@ -1194,14 +1222,16 @@ pub(crate) async fn run_stream(
                                         invalidate_stream(&mut video, &mut share_audio);
                                         dave.enter_sole_member_waiting()?;
                                         deadline = None;
+                                    } else if was_ready {
+                                        // The others go on watching: they share this epoch
+                                        // until the commit that removes who left.
+                                        dave.ready = true;
+                                        deadline = None;
                                     } else if was_group_member {
                                         deadline = Some(Instant::now() + Duration::from_secs(30));
                                         announced = false;
                                         awaiting_keyframe = true;
                                         invalidate_stream(&mut video, &mut share_audio);
-                                    } else if was_ready {
-                                        dave.ready = true;
-                                        deadline = None;
                                     }
                                 }
                             }
@@ -1228,7 +1258,16 @@ pub(crate) async fn run_stream(
                                     json_send(&mut ws, json!({"op":23,"d":{"transition_id":id}})).await?;
                                 }
                             }
-                            22 => dave.execute(transition(data)?)?,
+                            22 => {
+                                let id = transition(data)?;
+                                if dave.expects(id) || !dave.ready {
+                                    let keys = dave.pending == Some(id);
+                                    dave.execute(id)?;
+                                    rekeyed |= keys;
+                                } else {
+                                    log::debug!("go live: transition {id} was already overtaken");
+                                }
+                            }
                             24 => {
                                 if number(data, "protocol_version")? != 1 {
                                     return Err("Unsupported stream DAVE version");
@@ -1259,11 +1298,11 @@ pub(crate) async fn run_stream(
                                 }
                             }
                             29 | 30 => {
-                                announced = false;
-                                awaiting_keyframe = true;
-                                invalidate_stream(&mut video, &mut share_audio);
                                 match dave.group_changed(bytes[2], &bytes[3..]) {
                                     Ok(id) => {
+                                        // Those watching go on doing so meanwhile.
+                                        rekeyed |= id == 0;
+                                        rekey_deadline = Instant::now() + REKEY_PATIENCE;
                                         if id != 0 {
                                             json_send(&mut ws, json!({"op":23,"d":{"transition_id":id}})).await?;
                                         }

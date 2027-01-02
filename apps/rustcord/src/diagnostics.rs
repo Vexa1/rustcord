@@ -83,8 +83,15 @@ pub fn init() {
     // A side-by-side test window (`RUSTCORD_KEEP_OTHERS`) logs to `rustcord-test.log` in its
     // own config folder (see `paths`). If the usual file cannot be replaced (left behind by
     // another account or a sandbox), a second name is used.
-    let names: &[&str] =
-        if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() { &["rustcord-test.log"] } else { &["rustcord.log", "rustcord-2.log"] };
+    let names: &[&str] = if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() {
+        &["rustcord-test.log"]
+    } else if crate::app::new_window_requested() {
+        // Another window may be writing the usual log; new windows share one
+        // of their own, appended so they don't truncate each other's lines.
+        &["rustcord-window.log"]
+    } else {
+        &["rustcord.log", "rustcord-2.log"]
+    };
     let file = dir.and_then(|d| {
         let _ = std::fs::create_dir_all(&d);
         names.iter().find_map(|name| {
@@ -94,7 +101,12 @@ pub fn init() {
             if *name == "rustcord.log" && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
                 let _ = std::fs::rename(&path, d.join("rustcord-previous.log"));
             }
-            let f = File::create(&path).ok()?;
+            let new_window = crate::app::new_window_requested() && std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none();
+            let f = if new_window {
+                std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?
+            } else {
+                File::create(&path).ok()?
+            };
             let _ = LOG_PATH.set(path);
             Some(f)
         })
@@ -186,9 +198,19 @@ mod windows_crash {
 }
 
 /// Close other running RustCord windows (asked politely first, then forced).
-/// Skipped when `RUSTCORD_KEEP_OTHERS` is set (used for side-by-side testing).
+/// Skipped when `RUSTCORD_KEEP_OTHERS` is set (used for side-by-side testing)
+/// and for a new window (`--new-window` / `--account`), which runs beside the
+/// others.
 pub fn close_other_instances() {
     if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() {
+        return;
+    }
+    if crate::app::new_window_requested() {
+        // A new window leaves the others running. On Linux it takes over the
+        // launch listener only once no window holds it, so an ordinary launch
+        // still shows a window instead of replacing the others.
+        #[cfg(target_os = "linux")]
+        crate::linux::listen_beside();
         return;
     }
     #[cfg(target_os = "linux")]
@@ -262,6 +284,15 @@ pub fn release_unused_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
+    }
+    // macOS's own malloc (AppKit, Core Animation, AVFoundation) keeps what they free as well.
+    // SAFETY: only releases free memory, of every zone; any thread may call it.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
 }
 

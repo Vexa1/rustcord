@@ -3,7 +3,8 @@ use std::sync::{
     mpsc, Arc, Mutex, Weak,
 };
 
-use coreaudio::audio_unit::{AudioUnit, Scope};
+use coreaudio::audio_unit::{AudioUnit, Element, Scope};
+use objc2_audio_toolbox::kAudioOutputUnitProperty_CurrentDevice;
 use objc2_core_audio::{
     kAudioDeviceProcessorOverload, kAudioDevicePropertyDeviceIsAlive,
     kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultOutputDevice,
@@ -317,8 +318,18 @@ impl DefaultOutputMonitor {
                             );
                         }
                         Some(device) => {
-                            // DefaultOutput AudioUnit rerouted automatically: recompute and notify
-                            // the buffer depth for the new device.
+                            // RustCord: the unit is moved by hand. (Go Live listening in
+                            // changes the default, but not the speakers.)
+                            let moved = match stream.lock() {
+                                Ok(inner) if inner.device_id == device.audio_device_id => continue,
+                                Ok(mut inner) => inner.move_to(device.audio_device_id),
+                                Err(_) => break,
+                            };
+                            if let Err(error) = moved {
+                                emit_error(&error_callback, error);
+                                continue;
+                            }
+                            // Recompute and notify the buffer depth for the new device.
                             if let Some((frames, scope)) = &latency_refresh {
                                 if let Ok(inner) = stream.lock() {
                                     let depth =
@@ -371,11 +382,31 @@ impl Monitor for DefaultOutputMonitor {
     }
 }
 
+impl StreamInner {
+    /// RustCord: plays on another device from here on.
+    fn move_to(&mut self, device: AudioObjectID) -> Result<(), Error> {
+        self.audio_unit.stop()?;
+        self.audio_unit.uninitialize()?;
+        self.audio_unit.set_property(
+            kAudioOutputUnitProperty_CurrentDevice,
+            Scope::Global,
+            Element::Output,
+            Some(&device),
+        )?;
+        self.audio_unit.initialize()?;
+        self.device_id = device;
+        if self.playing {
+            self.audio_unit.start()?;
+        }
+        Ok(())
+    }
+}
+
 struct StreamInner {
     playing: bool,
     audio_unit: AudioUnit,
     // Track the device with which the audio unit was spawned
-    _device_id: AudioDeviceID,
+    device_id: AudioDeviceID,
     /// Manage the lifetime of the aggregate device used for loopback recording
     _loopback_device: Option<LoopbackDevice>,
 }

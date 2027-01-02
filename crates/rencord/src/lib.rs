@@ -18,7 +18,7 @@ pub use settings::{PluginSettings, SettingDef, SettingKind, SettingValue};
 use discord::model::{Id, Message, OutgoingMessage};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
@@ -143,6 +143,12 @@ pub trait Plugin: Send + Any {
         Vec::new()
     }
 
+    /// Whether this plugin returns messages from [`Plugin::fake_messages`].
+    /// The others are skipped there without a call per frame.
+    fn provides_fake_messages(&self) -> bool {
+        false
+    }
+
     /// Called before a message is sent. Mutate it, or return `false` to cancel.
     fn before_send(&mut self, _cx: &Cx, _msg: &mut OutgoingMessage) -> bool {
         true
@@ -233,9 +239,21 @@ struct ConfigFile {
 pub struct Rencord {
     pub external: wasm::External,
     entries: Vec<Entry>,
+    /// Plugin id → its place in `entries`, so `enabled` (called for each
+    /// message on screen, every frame) is a lookup, not a scan of all plugins.
+    index: HashMap<&'static str, usize>,
+    /// Places in `entries` of the plugins that provide fake messages
+    /// (`provides_fake_messages`), so `fake_messages` skips the rest.
+    fake_providers: Vec<usize>,
     path: Option<PathBuf>,
     me: Option<Id>,
     pub theme: ThemeConfig,
+}
+
+/// Part of RustCord rather than a plugin: always on, set in RustCord's own settings, and not
+/// on the plugin page. (FakeNitro: custom emoji and stickers anywhere, every stream quality.)
+pub fn is_built_in(id: &str) -> bool {
+    id == plugins::fake_nitro::ID
 }
 
 impl Entry {
@@ -265,7 +283,7 @@ impl Rencord {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let entries = plugins::builtin()
+        let entries: Vec<Entry> = plugins::builtin()
             .into_iter()
             .map(|mut plugin| {
                 let meta = plugin.meta();
@@ -278,7 +296,7 @@ impl Rencord {
                     plugin.load_state(state, &Cx { me: None, settings: &settings });
                 }
                 Entry {
-                    enabled: saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
+                    enabled: is_built_in(meta.id) || saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
                     settings,
                     plugin,
                     meta,
@@ -287,7 +305,16 @@ impl Rencord {
             })
             .collect();
 
-        let mut r = Self { entries, path, me: None, theme: file.theme, external: Default::default() };
+        let mut index = HashMap::with_capacity(entries.len());
+        let mut fake_providers = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            index.entry(e.meta.id).or_insert(i);
+            if e.plugin.provides_fake_messages() {
+                fake_providers.push(i);
+            }
+        }
+
+        let mut r = Self { entries, index, fake_providers, path, me: None, theme: file.theme, external: Default::default() };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
             e.guarded(me, (), |p, cx| p.start(cx));
@@ -316,7 +343,11 @@ impl Rencord {
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                if let Err(e) = std::fs::write(path, json) {
+                // Written whole then renamed, so a crash never leaves half a file.
+                // The temporary name is this process's own: two windows may save at once.
+                let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+                if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
+                    let _ = std::fs::remove_file(&tmp);
                     log::error!("couldn't save Rencord config: {e}");
                 }
             }
@@ -338,13 +369,15 @@ impl Rencord {
     /// The plugin with this id, if it's enabled (for features the client
     /// implements itself, like MessageSelect).
     pub fn enabled(&self, id: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.enabled && e.meta.id == id)
+        let &i = self.index.get(id)?;
+        let e = self.entries.get(i)?;
+        (e.enabled && e.meta.id == id).then_some(e)
     }
 
     pub fn set_enabled(&mut self, index: usize, enabled: bool) {
         let me = self.me;
         let Some(e) = self.entries.get_mut(index) else { return };
-        if e.enabled == enabled {
+        if e.enabled == enabled || is_built_in(e.meta.id) {
             return;
         }
         e.enabled = enabled;
@@ -370,7 +403,8 @@ impl Rencord {
 
     /// The enabled plugin with this id, if it's of type `T`.
     pub fn plugin_mut<T: Plugin + 'static>(&mut self, id: &str) -> Option<&mut T> {
-        let e = self.entries.iter_mut().find(|e| e.enabled && e.meta.id == id)?;
+        let &i = self.index.get(id)?;
+        let e = self.entries.get_mut(i).filter(|e| e.enabled && e.meta.id == id)?;
         let any: &mut dyn Any = &mut *e.plugin;
         any.downcast_mut::<T>()
     }
@@ -379,7 +413,11 @@ impl Rencord {
     pub fn fake_messages(&self, channel: Id) -> Vec<Message> {
         let me = self.me;
         let mut out = Vec::new();
-        for e in self.entries.iter().filter(|e| e.enabled) {
+        for &i in &self.fake_providers {
+            let Some(e) = self.entries.get(i) else { continue };
+            if !e.enabled {
+                continue;
+            }
             let cx = Cx { me, settings: &e.settings };
             if let Ok(mut list) = catch_unwind(AssertUnwindSafe(|| e.plugin.fake_messages(&cx, channel))) {
                 out.append(&mut list);
