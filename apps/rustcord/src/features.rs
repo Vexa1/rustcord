@@ -1259,9 +1259,12 @@ pub fn write_json<T: serde::Serialize>(file: &Path, value: &T) {
         let _ = std::fs::create_dir_all(d);
     }
     if let Ok(s) = serde_json::to_string(value) {
-        let tmp = file.with_extension("json.tmp");
+        // A name of this process's own: two windows may save at once.
+        let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, file);
+            if std::fs::rename(&tmp, file).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -2103,6 +2106,10 @@ impl RustCord {
             return;
         }
         self.profile = None;
+        // Another window may have added or removed an account since.
+        if !self.demo {
+            self.accounts = crate::accounts::Saved::load();
+        }
         self.account_menu = Some(AccountMenu { pos: anchor, opened_frame: self.frame(), status_open: false, switch_open: false, orbs_open: false });
         if let Some(me) = self.store.me.clone() {
             if !self.profiles.contains_key(&(me.id, None)) {

@@ -1698,14 +1698,14 @@ pub struct StickerItem {
 }
 
 /// How a message deleted while MessageLogger is active should be drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeletedStyle {
     #[default]
     Text,
     Overlay,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PastEdit {
     pub content: String,
     pub timestamp: Option<String>,

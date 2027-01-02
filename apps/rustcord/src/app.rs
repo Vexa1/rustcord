@@ -132,16 +132,67 @@ fn ready_place(
 /// (which is quitting) rather than asking it to show its window.
 pub const REPLACE_RUNNING: &str = "--replace";
 
+/// Starts another RustCord window beside the ones already running, for a
+/// second account. A window started this way neither hands its launch over
+/// to a running RustCord nor closes the others.
+pub const NEW_WINDOW: &str = "--new-window";
+/// With [`NEW_WINDOW`]: the saved account this window opens (its user ID).
+pub const ACCOUNT_ARG: &str = "--account";
+
+/// The value after `flag` (or after `flag=`), from this program's arguments.
+fn argument_value(flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == flag {
+            return args.next();
+        }
+        if let Some(v) = a.strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// The saved account this window was asked to open (`--account <ID>`).
+pub fn account_argument() -> Option<Id> {
+    argument_value(ACCOUNT_ARG).and_then(|v| v.parse().ok()).map(Id)
+}
+
+/// Whether this launch opens a window of its own beside any RustCord already
+/// running (`--new-window`, or `--account <ID>`).
+pub fn new_window_requested() -> bool {
+    std::env::args().skip(1).any(|a| a == NEW_WINDOW) || account_argument().is_some()
+}
+
+/// Remove `--account <ID>` / `--account=<ID>` from the arguments a restart
+/// passes on.
+fn drop_account_argument(args: &mut Vec<String>) {
+    let prefix = format!("{ACCOUNT_ARG}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == ACCOUNT_ARG {
+            args.drain(i..(i + 2).min(args.len()));
+        } else if args[i].starts_with(&prefix) {
+            args.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Whether this RustCord takes part in the single-instance hand-over (a
 /// second launch shows the running one's window and ends, see `main`). A
-/// demo (`--demo`), a test window (`RUSTCORD_KEEP_OTHERS`) or a developer
-/// build (`cargo run`) neither hands a launch over to a running RustCord nor
-/// takes one over from a launch: they start, and are replaced, as before.
+/// demo (`--demo`), a test window (`RUSTCORD_KEEP_OTHERS`), a new window
+/// (`--new-window` / `--account`) or a developer build (`cargo run`) neither
+/// hands a launch over to a running RustCord nor takes one over from a
+/// launch: they start, and are replaced, as before.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn single_instance() -> bool {
     !cfg!(debug_assertions)
         && std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none()
         && !std::env::args().any(|a| a == "--demo")
+        && !new_window_requested()
 }
 
 /// Where the system keeps saved logins (the `keyring` crate's store), as the
@@ -902,7 +953,15 @@ impl Launch {
             return Self { accounts: Default::default(), session: None };
         }
         let accounts = crate::accounts::Saved::load();
-        let session = accounts.active.and_then(|id| Some((id, crate::accounts::token(id)?)));
+        // A new window opens the account it was started for (if any), or the
+        // login page: it never quietly starts the account another window is
+        // already using.
+        let chosen = match account_argument() {
+            Some(id) => Some(id),
+            None if new_window_requested() => None,
+            None => accounts.active,
+        };
+        let session = chosen.and_then(|id| Some((id, crate::accounts::token(id)?)));
         if let Some((id, token)) = &session {
             log::info!("login: connecting with the saved login {}", crate::accounts::token_tag(token));
             backend.send(Command::Login { session: LAUNCH_SESSION, account: Some(*id), token: token.clone() });
@@ -949,7 +1008,14 @@ impl RustCord {
         let tray = crate::tray::start(cc.egui_ctx.clone());
         let tray_usable = tray.is_some();
         let window_file = crate::window_place::file(demo);
-        let window_place = crate::window_place::load(window_file.as_deref());
+        let mut window_place = crate::window_place::load(window_file.as_deref());
+        if new_window_requested() {
+            // Beside the window already open, not exactly over it.
+            if let Some(p) = &mut window_place {
+                p.x += 32;
+                p.y += 32;
+            }
+        }
         let gpu = cc.gl.as_ref().map(|gl| {
             use eframe::glow::HasContext;
             let (renderer, version) = unsafe { (gl.get_parameter_string(eframe::glow::RENDERER), gl.get_parameter_string(eframe::glow::VERSION)) };
@@ -1641,6 +1707,7 @@ impl RustCord {
         use crate::tray::TrayAction;
         for pick in picks {
             match pick {
+                TrayAction::NewWindow => self.open_new_window(None),
                 TrayAction::Open | TrayAction::About => {
                     self.show_window(ctx);
                     if pick == TrayAction::About {
@@ -1730,11 +1797,25 @@ impl RustCord {
     /// An installed copy starts the installed program: after an update, the
     /// new version. A test window's stays a test window (`RUSTCORD_KEEP_OTHERS`
     /// is passed on): it leaves the other RustCords and their settings alone.
+    /// Every other window restarts as itself: on the account it is on now,
+    /// and beside the other RustCord windows without closing them.
     pub fn restart(&mut self, ctx: &egui::Context) {
         if let Some(exe) = self.updater.as_ref().and_then(|u| u.exe()).or_else(|| std::env::current_exe().ok()) {
             // (A restart isn't a sign-in: the new window doesn't start in
             // the tray.)
             let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != crate::autostart::START_MINIMIZED && a != REPLACE_RUNNING).collect();
+            if !self.demo {
+                // A window keeps its own account, whichever it signed in to, and
+                // doesn't take over or close the other windows.
+                drop_account_argument(&mut args);
+                if !args.iter().any(|a| a == NEW_WINDOW) {
+                    args.push(NEW_WINDOW.into());
+                }
+                if let Some(id) = self.account {
+                    args.push(ACCOUNT_ARG.into());
+                    args.push(id.to_string());
+                }
+            }
             // On Windows the new RustCord would otherwise ask this one to show
             // its window and end (see `main`).
             if cfg!(windows) {
@@ -1759,6 +1840,38 @@ impl RustCord {
         // Nothing took over: this one stays open rather than leave none.
         self.show_window(ctx);
         self.toast(crate::i18n::tr("Something went wrong. Try again."), true);
+    }
+
+    /// Open another RustCord window beside this one: on the login page
+    /// (`account` None), or on a saved account, for running two accounts at
+    /// once. Started with [`NEW_WINDOW`], so it never takes over this window
+    /// or closes the others.
+    pub fn open_new_window(&mut self, account: Option<Id>) {
+        let Some(exe) = self.updater.as_ref().and_then(|u| u.exe()).or_else(|| std::env::current_exe().ok()) else {
+            log::warn!("window: couldn't open a new window: no program to start");
+            self.toast(crate::i18n::tr("Something went wrong. Try again."), true);
+            return;
+        };
+        let mut args: Vec<String> = vec![NEW_WINDOW.into()];
+        if self.demo {
+            // A demo window opens another demo window, not a real login.
+            args.push("--demo".into());
+        } else if let Some(id) = account {
+            args.push(ACCOUNT_ARG.into());
+            args.push(id.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        let mut cmd = crate::linux::desktop_command(exe);
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(&args);
+        match cmd.spawn() {
+            Ok(_) => log::info!("window: opened a new window ({})", if account.is_some() { "saved account" } else { "login page" }),
+            Err(e) => {
+                log::warn!("window: couldn't open a new window: {e}");
+                self.toast(crate::i18n::tr("Something went wrong. Try again."), true);
+            }
+        }
     }
 
     /// Ctrl + R, like Discord: reload the client where it stands. The session
@@ -2120,19 +2233,13 @@ impl RustCord {
                     self.store.warm_messages(channel, list);
                 }
             }
-            Event::CachedMessages { channel, list } => {
-                let mut applied = false;
-                if let Some(list) = list {
-                    if let Some(cm) = self.store.messages.get_mut(&channel) {
-                        if !cm.loaded && cm.list.is_empty() {
-                            cm.list = list;
-                            cm.loaded = true;
-                            cm.from_cache = true;
-                            cm.has_more = true;
-                            applied = true;
-                        }
-                    }
+            Event::LoggedMessages { channel, list } => {
+                if self.store.channels.contains_key(&channel) {
+                    self.store.merge_logged(channel, list);
                 }
+            }
+            Event::CachedMessages { channel, list } => {
+                let applied = list.is_some_and(|list| self.store.show_cached_page(channel, list));
                 if applied && self.scans_here(channel) {
                     self.ask_loaded_scans(channel);
                 }
@@ -3165,8 +3272,14 @@ impl RustCord {
                 if !self.unconfirmed.iter().any(|(m, deleted, _)| *m == id && !deleted) {
                     self.rencord.message_update(&old, &mut new);
                 }
+                let logged = new.meta.deleted || !new.meta.edit_history.is_empty();
                 if let Some(slot) = self.store.message_mut(channel, id) {
                     *slot = new;
+                }
+                if logged {
+                    if let Some(m) = self.store.message(channel, id) {
+                        self.persist_logged_message(channel, id, Some(m));
+                    }
                 }
                 self.scan_updated(channel, id);
             }
@@ -3214,9 +3327,25 @@ impl RustCord {
             }
             self.store.remove_message(channel, id);
         }
+        if action == DeleteAction::Keep {
+            if let Some(m) = self.store.message(channel, id) {
+                self.persist_logged_message(channel, id, Some(m));
+            }
+        } else {
+            self.persist_logged_message(channel, id, None);
+        }
         if self.editing.as_ref().is_some_and(|e| e.msg == id) {
             self.editing = None;
         }
+    }
+
+    /// Keep one message's MessageLogger state (deleted mark, edit history)
+    /// on disk, so it shows again after a restart. `None` forgets the message.
+    /// The rest of the channel's kept messages stay: the window may be
+    /// showing a jump or another part of the channel.
+    fn persist_logged_message(&self, channel: Id, id: Id, message: Option<&Message>) {
+        let (Some(account), false) = (self.account, self.demo) else { return };
+        crate::cache::save_logged_change(account, channel, id, message);
     }
 
     // ---- navigation ---------------------------------------------------------
@@ -4558,7 +4687,7 @@ impl RustCord {
     fn load_until_today(&mut self, channel: Id) {
         let Some(cm) = self.store.messages.get(&channel) else { return };
         let today = crate::store::today_start_id();
-        if cm.has_more && cm.error.is_none() && cm.list.len() < 200 && cm.list.first().is_some_and(|m| m.id >= today) {
+        if cm.has_more && cm.error.is_none() && cm.list.len() < 200 && cm.oldest_cursor().is_some_and(|id| id >= today) {
             self.load_older(channel);
         }
     }
@@ -4568,7 +4697,7 @@ impl RustCord {
         if cm.loading || !cm.has_more {
             return;
         }
-        let page = cm.list.first().map_or(Page::Latest, |m| Page::Before(m.id));
+        let page = cm.oldest_cursor().map_or(Page::Latest, Page::Before);
         cm.loading = true;
         cm.error = None;
         self.backend.send(Command::FetchMessages { channel, page });
@@ -4610,6 +4739,11 @@ impl RustCord {
                     cm.error = None;
                 }
                 self.backend.send(Command::FetchMessages { channel, page: Page::Latest });
+            }
+            // Put MessageLogger's kept messages from the whole channel back
+            // into the present view (a jump showed only its own page).
+            if let (Some(account), false) = (self.account, self.demo) {
+                self.backend.send(Command::LoadCachedMessages { account, channel });
             }
         }
         let until = self.ctx.input(|i| i.time) + 1.0;
@@ -4970,8 +5104,14 @@ impl RustCord {
             new.content = e.text.clone();
             new.edited_timestamp = Some(chrono::Utc::now().to_rfc3339());
             self.rencord.message_update(&old, &mut new);
+            let logged = new.meta.deleted || !new.meta.edit_history.is_empty();
             if let Some(slot) = self.store.message_mut(e.channel, e.msg) {
                 *slot = new;
+            }
+            if logged {
+                if let Some(m) = self.store.message(e.channel, e.msg) {
+                    self.persist_logged_message(e.channel, e.msg, Some(m));
+                }
             }
             self.unconfirmed.push((e.msg, false, old));
         }
@@ -5002,6 +5142,13 @@ impl RustCord {
             self.message_motion.get_mut().restored(msg);
             self.store.insert_message(before);
         }
+        // An optimistic delete or edit that Discord refused: the kept copy on
+        // disk goes back to what the message is again.
+        if let Some(m) = self.store.message(channel, msg) {
+            self.persist_logged_message(channel, msg, Some(m));
+        } else {
+            self.persist_logged_message(channel, msg, None);
+        }
         let text = if deleted { "Couldn't delete message: {e}" } else { "Couldn't edit message: {e}" };
         self.toast(crate::i18n::trf(text, &[("e", &error)]), true);
     }
@@ -5021,6 +5168,8 @@ impl RustCord {
         if was_fake {
             self.rencord.save();
         }
+        let removes = matches!(&outcome, rencord::ActionOutcome::RemoveMessage);
+        let touches_log = !was_fake && (removes || action == "remove" || action == "clear-history");
         match outcome {
             rencord::ActionOutcome::RemoveMessage => self.store.remove_message(channel, msg),
             rencord::ActionOutcome::OpenUrl(url) if url.starts_with("https://") => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
@@ -5045,6 +5194,13 @@ impl RustCord {
                 }
             }
             _ => {}
+        }
+        if touches_log {
+            if let Some(m) = self.store.message(channel, msg) {
+                self.persist_logged_message(channel, msg, Some(m));
+            } else {
+                self.persist_logged_message(channel, msg, None);
+            }
         }
     }
 

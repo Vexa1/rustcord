@@ -530,7 +530,7 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Favorites, Stage channels, Discover, Events, Server and Channel Settings (with Discord's Server
   Profile page: traits, games and the server's card as it will look), Mod View, onboarding,
   membership applications, and apps: the App Directory and apps' commands in message and user menus
-- Several accounts: Switch Accounts in the account menu
+- Several accounts: Switch Accounts in the account menu, or open a new window (tray menu or Manage Accounts) to run two accounts at once
 - DMs and group DMs, unread state and mention badges synced with Discord
 - Friends page (online, all, pending, blocked), quick switcher, invites, muting and notification levels
 - Remembers where you were in every server and chat, also after a restart
@@ -619,7 +619,7 @@ native hooks at the same points instead, and popular plugins are ported to them 
 
 | Plugin | Vencord equivalent | What it does |
 | --- | --- | --- |
-| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history. Ignore lists for users, channels and servers. |
+| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history; kept across restarts. Ignore lists for users, channels and servers. |
 | ClearURLs | ClearURLs | Strips tracking parameters (`utm_*`, `fbclid`, `si`, Amazon `/ref=`, …) from links before they're sent. Custom rules supported. |
 | MessageSelect | (none) | Hold Ctrl + Shift and click messages to check them off, then Ctrl + C copies them all; Esc clears. |
 | SilentTyping | SilentTyping | Others don't see "is typing…" from you. |
@@ -810,8 +810,9 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   That includes your PC's language and time zone, which Discord's login page sends anyway: a
   login that changes them a second after sign-in is one Discord ends.
 - **Local data:** so your account opens instantly, a snapshot of it (servers, channels, DMs,
-  friends, read states; never the token) and the newest messages of recently opened channels
-  are kept in `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
+  friends, read states; never the token), the newest messages of recently opened channels, and
+  the deleted messages and edit histories MessageLogger keeps are kept in
+  `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
   you log out. On Linux they're in `~/.cache/rustcord`, on macOS in
   `~/Library/Caches/dev.RustCord.RustCord`, in a folder only your user can open, but not
   encrypted there yet.

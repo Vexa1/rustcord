@@ -319,6 +319,9 @@ pub enum Event {
     Messages { channel: Id, page: crate::store::Page, result: Result<Vec<Message>, String> },
     /// A channel's saved history read from disk (`None` if there is none).
     CachedMessages { channel: Id, list: Option<Vec<Message>> },
+    /// MessageLogger's kept messages for a channel (deleted messages and edit
+    /// histories), read from disk.
+    LoggedMessages { channel: Id, list: Vec<Message> },
     WarmMessages { channel: Id, list: Vec<Message> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
@@ -2255,14 +2258,26 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             list.drain(..list.len().saturating_sub(50));
                             em.emit(Event::WarmMessages { channel, list });
                         }
+                        let logged = crate::cache::load_logged_messages(account, channel);
+                        if !logged.is_empty() {
+                            em.emit(Event::LoggedMessages { channel, list: logged });
+                        }
                     }
                 });
             }
             Command::LoadCachedMessages { account, channel } => {
                 let em = em.clone();
                 tokio::spawn(async move {
-                    let list = tokio::task::spawn_blocking(move || crate::cache::load_messages(account, channel)).await.ok().flatten();
-                    em.emit(Event::CachedMessages { channel, list });
+                    let (cached, logged) = tokio::task::spawn_blocking(move || {
+                        (crate::cache::load_messages(account, channel), crate::cache::load_logged_messages(account, channel))
+                    })
+                    .await
+                    .ok()
+                    .unwrap_or((None, Vec::new()));
+                    em.emit(Event::CachedMessages { channel, list: cached });
+                    if !logged.is_empty() {
+                        em.emit(Event::LoggedMessages { channel, list: logged });
+                    }
                 });
             }
             Command::Send(msg) if !msg.uploads.is_empty() => {

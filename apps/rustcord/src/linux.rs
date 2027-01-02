@@ -214,8 +214,13 @@ pub fn replace_running() {
             return;
         }
     };
-    let can_show = crate::app::single_instance();
-    let spawned = std::thread::Builder::new().name("rustcord-instance".into()).spawn(move || loop {
+    serve(listener, uid, crate::app::single_instance());
+}
+
+/// Answer launch requests on `listener` until this process ends: show this
+/// window, or quit when asked to replace it.
+fn serve(listener: UnixListener, uid: u32, can_show: bool) {
+    if let Err(e) = std::thread::Builder::new().name("rustcord-instance".into()).spawn(move || loop {
         let quit = wait_for_request(&listener, uid, can_show);
         if quit {
             log::info!("RustCord was launched again: closing this one");
@@ -227,10 +232,32 @@ pub fn replace_running() {
         if let Some(ui) = UI.get() {
             ui.request_repaint();
         }
-    });
-    if let Err(e) = spawned {
+    }) {
         log::warn!("linux: another launch won't be able to close this RustCord ({e})");
     }
+}
+
+/// Beside the windows already running: hold the launch listener once no window
+/// holds it (now, or when the window that did exits), without asking any
+/// window to quit or closing it. So an ordinary launch shows a window again
+/// instead of replacing the others when the first window is gone.
+pub fn listen_beside() {
+    // SAFETY: getuid has no preconditions and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let Ok(name) = SocketAddr::from_abstract_name(format!("rustcord-{uid}")) else { return };
+    let _ = std::thread::Builder::new().name("rustcord-listener".into()).spawn(move || {
+        let listener = loop {
+            match UnixListener::bind_addr(&name) {
+                Ok(listener) => break listener,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    log::warn!("linux: another launch won't be able to show this RustCord ({e})");
+                    return;
+                }
+            }
+        };
+        serve(listener, uid, true);
+    });
 }
 
 /// As the window opens: the UI to wake when another launch asks this

@@ -18,6 +18,9 @@ use std::sync::mpsc::Receiver;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
+    /// "New Window": another RustCord window beside this one (its login page,
+    /// or another account from Manage Accounts).
+    NewWindow,
     About,
     /// "Check For Updates...": Settings → About, checking right away.
     CheckForUpdates,
@@ -261,6 +264,7 @@ mod linux {
                 StandardItem { label: "RustCord".into(), enabled: false, ..Default::default() }.into(),
                 MenuItem::Separator,
                 StandardItem { label: crate::i18n::tr("Open RustCord").into(), activate: Box::new(|t: &mut Tray| t.send(TrayAction::Open)), ..Default::default() }.into(),
+                StandardItem { label: crate::i18n::tr("New Window").into(), activate: Box::new(|t: &mut Tray| t.send(TrayAction::NewWindow)), ..Default::default() }.into(),
             ];
             if let Some(call) = self.state.call {
                 items.push(MenuItem::Separator);
@@ -827,6 +831,7 @@ mod win {
 
     const WM_TRAY: u32 = WM_APP + 1;
     const ID_OPEN: usize = 1;
+    const ID_NEW_WINDOW: usize = 10;
     const ID_ABOUT: usize = 2;
     const ID_RESET: usize = 3;
     const ID_RESTART: usize = 4;
@@ -1959,6 +1964,7 @@ mod win {
         add(MF_STRING | MF_GRAYED, 0, "RustCord");
         separator();
         add(MF_STRING, ID_OPEN, tr("Open RustCord"));
+        add(MF_STRING, ID_NEW_WINDOW, tr("New Window"));
         if let Some(call) = call {
             separator();
             let ticked = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -2016,6 +2022,7 @@ mod win {
             WM_COMMAND => {
                 match wparam & 0xffff {
                     ID_OPEN => send(TrayAction::Open),
+                    ID_NEW_WINDOW => send(TrayAction::NewWindow),
                     ID_ABOUT => send(TrayAction::About),
                     ID_UPDATES => send(TrayAction::CheckForUpdates),
                     ID_MUTE => send(TrayAction::ToggleMute),

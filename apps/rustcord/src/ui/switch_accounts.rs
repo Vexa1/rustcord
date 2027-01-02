@@ -27,6 +27,7 @@ pub struct ManageAccounts {
 pub enum FlyoutPick {
     Switch(Id),
     Manage,
+    NewWindow,
 }
 
 /// Discord's "active" check: a white tick in a brand circle, 18 px.
@@ -83,20 +84,34 @@ pub fn flyout_rows(ui: &mut Ui, t: &Theme, accounts: &[Account], active: Option<
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         pick = Some(FlyoutPick::Manage);
     }
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, overlay(0.16));
+    }
+    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("New Window"), crate::style::medium(14.0), t.header_primary);
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        pick = Some(FlyoutPick::NewWindow);
+    }
     pick
 }
 
 enum Action {
     Switch(Id),
+    OpenWindow(Id),
     OpenMenu(Id, Pos2),
     LogOut(Id),
     Add,
+    NewWindow,
     Close,
 }
 
 impl RustCord {
     pub fn open_manage_accounts(&mut self) {
         self.account_menu = None;
+        // Another window may have added or removed an account since.
+        if !self.demo {
+            self.accounts = crate::accounts::Saved::load();
+        }
         self.manage_accounts = Some(ManageAccounts::default());
     }
 
@@ -166,7 +181,7 @@ impl RustCord {
                 });
             });
 
-            // "Add an account": a secondary button the width of the list.
+            // "Add an account" and "New Window": secondary buttons the width of the list.
             ui.add_space(8.0);
             Frame::none().inner_margin(Margin { left: 24.0, right: 24.0, top: 16.0, bottom: 16.0 }).show(ui, |ui| {
                 let (r, resp) = ui.allocate_exact_size(vec2(WINDOW_W - 48.0, 40.0), Sense::click());
@@ -176,10 +191,18 @@ impl RustCord {
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     action = Some(Action::Add);
                 }
+                ui.add_space(8.0);
+                let (r, resp) = ui.allocate_exact_size(vec2(WINDOW_W - 48.0, 40.0), Sense::click());
+                ui.painter().rect_filled(r, 8.0, overlay(if resp.hovered() { 0.2 } else { 0.12 }));
+                ui.painter().rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, overlay(0.04)));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("New Window"), crate::style::medium(16.0), t.header_primary);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    action = Some(Action::NewWindow);
+                }
             });
         });
 
-        // An account's menu: "Log out".
+        // An account's menu: "Open in New Window", "Log out".
         let mut menu_rect = None;
         if let Some((id, at)) = menu {
             let area = egui::Area::new(egui::Id::new("manage_accounts_menu")).order(Order::Tooltip).pivot(Align2::RIGHT_TOP).fixed_pos(at).constrain(true).show(ctx, |ui| {
@@ -189,7 +212,16 @@ impl RustCord {
                     .stroke(Stroke::new(1.0_f32, t.border_subtle))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        let (r, resp) = ui.allocate_exact_size(vec2(126.0, 34.0), Sense::click());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let (r, resp) = ui.allocate_exact_size(vec2(180.0, 34.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(r, 4.0, overlay(0.12));
+                        }
+                        ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Open in New Window"), crate::style::medium(14.0), t.header_primary);
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            action = Some(Action::OpenWindow(id));
+                        }
+                        let (r, resp) = ui.allocate_exact_size(vec2(180.0, 34.0), Sense::click());
                         let hovered = resp.hovered();
                         if hovered {
                             ui.painter().rect_filled(r, 4.0, t.danger);
@@ -209,6 +241,14 @@ impl RustCord {
             Some(Action::Switch(id)) => {
                 self.manage_accounts = None;
                 self.switch_account(id);
+            }
+            Some(Action::OpenWindow(id)) => {
+                self.manage_accounts = None;
+                self.open_new_window(Some(id));
+            }
+            Some(Action::NewWindow) => {
+                self.manage_accounts = None;
+                self.open_new_window(None);
             }
             Some(Action::OpenMenu(id, at)) => {
                 if let Some(s) = self.manage_accounts.as_mut() {

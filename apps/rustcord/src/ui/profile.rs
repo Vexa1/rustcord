@@ -3283,6 +3283,7 @@ impl RustCord {
             match pick {
                 super::switch_accounts::FlyoutPick::Switch(id) => self.switch_account(id),
                 super::switch_accounts::FlyoutPick::Manage => self.open_manage_accounts(),
+                super::switch_accounts::FlyoutPick::NewWindow => self.open_new_window(None),
             }
         } else if open_badges {
             self.account_menu = None;

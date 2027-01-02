@@ -264,10 +264,26 @@ impl Saved {
         let Some(dir) = crate::paths::config_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let tmp = dir.join("accounts.json.tmp");
+            // A name of this process's own: two windows may save at once.
+            let tmp = dir.join(format!("accounts.{}.json.tmp", std::process::id()));
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, dir.join(FILE));
             }
+        }
+    }
+
+    /// The accounts saved on disk, when the file is there.
+    fn read_disk() -> Option<Self> {
+        let dir = crate::paths::config_dir()?;
+        let bytes = std::fs::read(dir.join(FILE)).ok()?;
+        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// Take up what another window saved since this one last wrote: two
+    /// windows share the file, so each change starts from the disk's copy.
+    fn refresh(&mut self) {
+        if let Some(disk) = Self::read_disk() {
+            *self = disk;
         }
     }
 
@@ -284,6 +300,7 @@ impl Saved {
     /// lasts only until RustCord closes.
     pub fn add(&mut self, id: Id, token: &str) -> bool {
         let kept = store_token(id, token);
+        self.refresh();
         if self.get(id).is_none() {
             self.list.push(Account { id, ..Default::default() });
         }
@@ -293,6 +310,7 @@ impl Saved {
     }
 
     pub fn set_active(&mut self, id: Id) {
+        self.refresh();
         if self.active != Some(id) {
             self.active = Some(id);
             self.save();
@@ -301,6 +319,7 @@ impl Saved {
 
     /// Keep the switcher's names and avatar as READY has them now.
     pub fn update(&mut self, me: &User) {
+        self.refresh();
         let Some(a) = self.list.iter_mut().find(|a| a.id == me.id) else { return };
         if a.username != me.username || a.global_name != me.global_name || a.avatar != me.avatar {
             a.username = me.username.clone();
@@ -334,6 +353,7 @@ impl Saved {
             crate::cache::remove_tree(&dir);
         }
         crate::cache::forget_account(id);
+        self.refresh();
         self.list.retain(|a| a.id != id);
         if self.active == Some(id) {
             self.active = None;

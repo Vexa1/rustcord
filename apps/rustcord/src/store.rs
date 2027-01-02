@@ -96,6 +96,10 @@ pub struct ChannelMessages {
     pub stale: bool,
     /// Showing the page cached on disk until the fresh one arrives.
     pub from_cache: bool,
+    /// The oldest message from the pages loaded (where older history is
+    /// asked from). MessageLogger's kept messages can sit below it: kept
+    /// in `list` without having come from a page loaded now.
+    pub oldest_loaded: Option<Id>,
     pub error: Option<String>,
     /// Last time the channel was opened (or prefetched).
     pub viewed: Option<Instant>,
@@ -107,6 +111,14 @@ pub struct ChannelMessages {
     /// The newest messages from before such a jump, for Jump To Present
     /// while nothing has arrived since (Discord web's cached present).
     pub present: Vec<Message>,
+}
+
+impl ChannelMessages {
+    /// Where loading older history starts: before the oldest message a page
+    /// loaded, not before a kept message older than the pages loaded.
+    pub fn oldest_cursor(&self) -> Option<Id> {
+        self.oldest_loaded.or_else(|| self.list.first().map(|m| m.id))
+    }
 }
 
 /// Messages a history page asks for, as Discord web asks: the newest, older
@@ -3177,6 +3189,7 @@ impl Store {
             if cut > 0 {
                 cm.list.drain(..cut);
                 cm.has_more = true;
+                cm.oldest_loaded = cm.list.first().map(|m| m.id);
             }
         }
     }
@@ -3193,6 +3206,7 @@ impl Store {
         if cut > 0 {
             cm.list.drain(..cut);
             cm.has_more = true;
+            cm.oldest_loaded = cm.list.first().map(|m| m.id);
         }
     }
 
@@ -3251,6 +3265,7 @@ impl Store {
             if extra > 0 {
                 cm.list.drain(..extra);
                 cm.has_more = true;
+                cm.oldest_loaded = cm.list.first().map(|m| m.id);
             }
         }
         true
@@ -3313,6 +3328,7 @@ impl Store {
         cm.loading = false;
         cm.error = None;
         let (half, first_after) = (JUMP_PAGE / 2, JUMP_PAGE / 2 + JUMP_PAGE % 2);
+        let page_oldest = msgs.iter().map(|m| m.id).min();
         let mut ids: Vec<Id> = msgs.iter().map(|m| m.id).chain([target]).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -3325,10 +3341,13 @@ impl Store {
         let meets = msgs.first().is_some_and(|m| first.is_some_and(|f| m.id >= f));
         let joins = (!newer || meets) && cm.loaded && !cm.from_cache && !cm.newer;
         if joins {
-            if msgs.last().is_none_or(|m| cm.list.first().is_none_or(|f| m.id < f.id)) {
+            if msgs.last().is_none_or(|m| cm.oldest_cursor().is_none_or(|f| m.id < f)) {
                 cm.has_more = older;
             }
             cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+            if let Some(id) = page_oldest {
+                cm.oldest_loaded = Some(cm.oldest_loaded.map_or(id, |old| old.min(id)));
+            }
         } else {
             if newer && !cm.newer && cm.loaded && !cm.from_cache {
                 let sent = cm.list.iter().filter(|m| !(m.meta.pending || m.meta.failed));
@@ -3338,8 +3357,25 @@ impl Store {
             if !newer {
                 cm.present.clear();
             }
-            cm.list.retain(|m| m.meta.pending || m.meta.failed);
-            cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+            // Messages in the jump page that already had MessageLogger's state
+            // in memory keep it; messages outside the page stay only on disk
+            // (and come back with Jump To Present).
+            let old = std::mem::take(&mut cm.list);
+            for m in msgs.iter_mut() {
+                let Ok(i) = old.binary_search_by_key(&m.id, |x| x.id) else { continue };
+                let prev = &old[i].meta;
+                if prev.deleted {
+                    m.meta.deleted = true;
+                    m.meta.deleted_style = prev.deleted_style;
+                }
+                if m.meta.edit_history.is_empty() && !prev.edit_history.is_empty() {
+                    m.meta.edit_history = prev.edit_history.clone();
+                    m.meta.edits_inline = prev.edits_inline;
+                }
+            }
+            let kept: Vec<Message> = old.into_iter().filter(|m| m.meta.pending || m.meta.failed).collect();
+            cm.list = merge_page(kept, msgs);
+            cm.oldest_loaded = page_oldest;
             cm.has_more = older;
             cm.newer = newer;
         }
@@ -3362,7 +3398,11 @@ impl Store {
         }
         let empty = msgs.is_empty();
         let full = msgs.len() >= PAGE;
+        let page_oldest = msgs.iter().map(|m| m.id).min();
         cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+        if cm.oldest_loaded.is_none() {
+            cm.oldest_loaded = page_oldest;
+        }
         let newest = cm.list.iter().rev().find(|m| !(m.meta.pending || m.meta.failed)).map(|m| m.id);
         let behind = last.is_some_and(|l| newest.is_none_or(|n| n < l));
         // (Not once a page came back empty: the newest may have been deleted.)
@@ -3378,12 +3418,16 @@ impl Store {
     pub fn back_to_present(&mut self, channel: Id) -> bool {
         let Some(cm) = self.messages.get_mut(&channel).filter(|cm| cm.newer) else { return true };
         cm.newer = false;
-        cm.list.retain(|m| m.meta.pending || m.meta.failed);
+        // MessageLogger's kept messages stay in memory (and on disk) even if
+        // the kept present page has to be loaded again.
+        cm.list.retain(keep_message);
         let present = std::mem::take(&mut cm.present);
         cm.has_more = true;
         if present.is_empty() {
+            cm.oldest_loaded = None;
             return false;
         }
+        cm.oldest_loaded = present.first().map(|m| m.id);
         cm.list = merge_page(std::mem::take(&mut cm.list), present);
         true
     }
@@ -3396,7 +3440,62 @@ impl Store {
             return;
         }
         let viewed = Some(Instant::now());
-        self.messages.insert(channel, ChannelMessages { list, loaded: true, stale: true, from_cache: true, has_more: true, viewed, ..Default::default() });
+        let oldest_loaded = list.first().map(|m| m.id);
+        self.messages.insert(channel, ChannelMessages { list, loaded: true, stale: true, from_cache: true, has_more: true, oldest_loaded, viewed, ..Default::default() });
+    }
+
+    /// Show a channel's saved page from disk until the fresh one arrives,
+    /// keeping anything already loaded in it (MessageLogger's kept messages).
+    pub fn show_cached_page(&mut self, channel: Id, list: Vec<Message>) -> bool {
+        let Some(cm) = self.messages.get_mut(&channel) else { return false };
+        if cm.loaded {
+            return false;
+        }
+        let oldest = list.first().map(|m| m.id);
+        cm.list = merge_page(std::mem::take(&mut cm.list), list);
+        cm.oldest_loaded = oldest;
+        cm.loaded = true;
+        cm.from_cache = true;
+        cm.has_more = true;
+        true
+    }
+
+    /// Put the messages MessageLogger kept on disk back into a channel: ones
+    /// the list doesn't have yet are inserted (marked deleted, or with their
+    /// edit history), and one it does have keeps its loaded text with the
+    /// saved marks and history added.
+    pub fn merge_logged(&mut self, channel: Id, mut logged: Vec<Message>) {
+        if logged.is_empty() {
+            return;
+        }
+        self.learn_page(&mut logged);
+        logged.sort_unstable_by_key(|m| m.id);
+        logged.dedup_by_key(|m| m.id);
+        let cm = self.messages.entry(channel).or_default();
+        let mut out = Vec::with_capacity(cm.list.len() + logged.len());
+        let (mut old, mut saved) = (std::mem::take(&mut cm.list).into_iter().peekable(), logged.into_iter().peekable());
+        loop {
+            match (old.peek(), saved.peek()) {
+                (Some(a), Some(b)) if a.id < b.id => out.extend(old.next()),
+                (Some(a), Some(b)) if a.id == b.id => {
+                    let mut m = old.next().unwrap();
+                    let s = saved.next().unwrap();
+                    if s.meta.deleted {
+                        m.meta.deleted = true;
+                        m.meta.deleted_style = s.meta.deleted_style;
+                    }
+                    if m.meta.edit_history.is_empty() && !s.meta.edit_history.is_empty() {
+                        m.meta.edit_history = s.meta.edit_history;
+                        m.meta.edits_inline = s.meta.edits_inline;
+                    }
+                    out.push(m);
+                }
+                (_, Some(_)) => out.extend(saved.next()),
+                (Some(_), None) => out.extend(old.next()),
+                (None, None) => break,
+            }
+        }
+        cm.list = out;
     }
 
     /// Merge a REST page (newest-first) into the cache.
@@ -3406,7 +3505,7 @@ impl Store {
         // An older page asked for before the list changed under it (Jump To
         // Present, a jump): it no longer joins on.
         if let Some(b) = before {
-            if cm.list.first().is_some_and(|f| f.id != b) {
+            if cm.oldest_cursor().is_some_and(|f| f != b) {
                 cm.loading = false;
                 return;
             }
@@ -3421,20 +3520,28 @@ impl Store {
             return;
         }
         // The disk-cached page is replaced by the real one (it may have
-        // messages deleted since).
-        if before.is_none() && cm.from_cache {
-            cm.list.retain(|m| m.meta.pending || m.meta.failed);
+        // messages deleted since). Messages only RustCord holds (unsent,
+        // failed, and MessageLogger's kept deletes and edit histories) stay.
+        let replacing = before.is_none() && cm.from_cache;
+        if replacing {
+            cm.list.retain(keep_message);
             cm.from_cache = false;
             cm.loaded = false;
         }
         if before.is_some() || !cm.loaded {
             cm.has_more = msgs.len() >= 50;
         }
+        let page_oldest = msgs.iter().map(|m| m.id).min();
         cm.loaded = true;
         cm.loading = false;
         cm.stale = false;
         cm.error = None;
         cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+        if replacing {
+            cm.oldest_loaded = page_oldest;
+        } else if let Some(id) = page_oldest {
+            cm.oldest_loaded = Some(cm.oldest_loaded.map_or(id, |old| old.min(id)));
+        }
     }
 
     /// Name colour from the highest coloured role, like Discord.
@@ -4620,6 +4727,108 @@ mod tests {
     /// Newest first, as Discord sends a page.
     fn rpage(ids: impl DoubleEndedIterator<Item = u64>) -> Vec<Message> {
         page(&ids.rev().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn logged_messages_come_back_with_their_state() {
+        use discord::model::{DeletedStyle, PastEdit};
+        let ch = Id(9);
+        let mut store = Store::default();
+        store.add_history(ch, None, vec![Message { id: Id(10), channel_id: ch, content: "fresh text".into(), ..Default::default() }]);
+        let mut saved = Message { id: Id(10), channel_id: ch, content: "saved text".into(), ..Default::default() };
+        saved.meta.edit_history = vec![PastEdit { content: "old text".into(), timestamp: None }];
+        saved.meta.edits_inline = true;
+        let mut gone = Message { id: Id(11), channel_id: ch, content: "deleted".into(), ..Default::default() };
+        gone.meta.deleted = true;
+        gone.meta.deleted_style = DeletedStyle::Overlay;
+        let mut fresh = Message { id: Id(12), channel_id: ch, content: "new".into(), ..Default::default() };
+        fresh.meta.deleted = false;
+        store.merge_logged(ch, vec![saved, gone]);
+        let list = &store.messages[&ch].list;
+        assert_eq!(list.iter().map(|m| m.id.0).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(list[0].content, "fresh text");
+        assert_eq!(list[0].meta.edit_history.len(), 1);
+        assert!(list[0].meta.edits_inline);
+        assert!(list[1].meta.deleted && list[1].meta.deleted_style == DeletedStyle::Overlay);
+        // The fresh page replaces the cached one; MessageLogger's messages stay.
+        store.messages.get_mut(&ch).unwrap().from_cache = true;
+        store.add_history(ch, None, vec![fresh]);
+        let list = &store.messages[&ch].list;
+        assert_eq!(list.iter().map(|m| m.id.0).collect::<Vec<_>>(), [10, 11, 12]);
+        assert_eq!(list[0].meta.edit_history.len(), 1);
+        assert!(list[1].meta.deleted);
+    }
+
+    #[test]
+    fn a_jump_keeps_logger_state_where_it_shows_and_back_at_present() {
+        let ch = Id(9);
+        let mut store = Store::default();
+        store.channels.insert(ch, Channel { id: ch, last_message_id: Some(Id(1000)), ..Default::default() });
+        store.add_history(ch, None, rpage(951..=1000));
+        let mut deleted = store.message(ch, Id(990)).unwrap().clone();
+        deleted.meta.deleted = true;
+        if let Some(slot) = store.message_mut(ch, Id(990)) {
+            *slot = deleted;
+        }
+        let mut edited = store.message(ch, Id(960)).unwrap().clone();
+        edited.meta.edit_history.push(discord::model::PastEdit { content: "old".into(), timestamp: None });
+        edited.meta.edits_inline = true;
+        if let Some(slot) = store.message_mut(ch, Id(960)) {
+            *slot = edited;
+        }
+        // A jump far back shows its own page, not the deleted message at the present.
+        store.add_page(ch, Page::Around(Id(500)), rpage(485..=514));
+        assert_eq!(store.messages[&ch].list[0].id, Id(485));
+        assert!(store.message(ch, Id(990)).is_none());
+        // A logged message in the jump page stays kept across Jump To Present.
+        let mut jump_deleted = store.message(ch, Id(500)).unwrap().clone();
+        jump_deleted.meta.deleted = true;
+        if let Some(slot) = store.message_mut(ch, Id(500)) {
+            *slot = jump_deleted;
+        }
+        // Jump To Present brings the present's kept messages back with their state.
+        assert!(store.back_to_present(ch));
+        assert!(store.message(ch, Id(990)).is_some_and(|m| m.meta.deleted));
+        assert!(store.message(ch, Id(960)).is_some_and(|m| m.meta.edits_inline));
+        assert!(store.message(ch, Id(500)).is_some_and(|m| m.meta.deleted));
+        // A present page lost meanwhile (a live message arrived while jumped)
+        // leaves kept messages in memory for the fresh page.
+        {
+            let cm = store.messages.get_mut(&ch).unwrap();
+            cm.newer = true;
+            cm.present.clear();
+        }
+        assert!(!store.back_to_present(ch));
+        assert!(store.message(ch, Id(990)).is_some_and(|m| m.meta.deleted));
+        assert!(store.message(ch, Id(960)).is_some_and(|m| m.meta.edits_inline));
+        store.add_history(ch, None, rpage(951..=1000));
+        assert!(store.message(ch, Id(990)).is_some_and(|m| m.meta.deleted));
+        assert!(store.message(ch, Id(960)).is_some_and(|m| m.meta.edits_inline));
+        assert_eq!(store.messages[&ch].oldest_cursor(), Some(Id(951)));
+    }
+
+    #[test]
+    fn kept_messages_below_the_page_do_not_move_the_history_cursor() {
+        let ch = Id(9);
+        let mut store = Store::default();
+        store.show_cached_page(ch, rpage(101..=150));
+        let mut gone = Message { id: Id(50), channel_id: ch, content: "old".into(), ..Default::default() };
+        gone.meta.deleted = true;
+        store.merge_logged(ch, vec![gone]);
+        assert_eq!(store.messages[&ch].oldest_cursor(), Some(Id(101)));
+        // The fresh page replaces the cached one; the kept message from before it stays.
+        store.add_history(ch, None, rpage(151..=200));
+        let cm = &store.messages[&ch];
+        assert_eq!((cm.list.first().unwrap().id, cm.oldest_cursor()), (Id(50), Some(Id(151))));
+        // An older page asked for before the kept old message doesn't join.
+        store.add_history(ch, Some(Id(50)), rpage(1..=49));
+        assert_eq!(store.messages[&ch].list.len(), 51);
+        // An older page before the cursor joins; the kept message stays at the front.
+        store.add_history(ch, Some(Id(151)), rpage(101..=150));
+        let cm = &store.messages[&ch];
+        assert_eq!(cm.oldest_cursor(), Some(Id(101)));
+        assert_eq!(cm.list.len(), 101);
+        assert!(cm.list[0].meta.deleted && cm.list[0].id == Id(50));
     }
 
     #[test]

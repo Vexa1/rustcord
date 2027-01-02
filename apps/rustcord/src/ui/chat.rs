@@ -1705,7 +1705,7 @@ impl RustCord {
         self.new_since = Some(crate::app::NewSince { bar: false, ..n });
         let me = self.store.me_id();
         let first = self.store.messages.get(&ch).and_then(|cm| {
-            let more = cm.has_more && cm.list.first().is_some_and(|m| m.id > n.last_read);
+            let more = cm.has_more && cm.oldest_cursor().is_some_and(|m| m > n.last_read);
             (!more).then(|| cm.list.iter().find(|m| m.id > n.last_read && Some(m.author.id) != me).map(|m| m.id)).flatten()
         });
         self.jump_to_message(ch, first.unwrap_or(n.last_read), 0);
@@ -3672,7 +3672,7 @@ impl RustCord {
                     } else if !restore_ready && cm.loaded && !cm.loading && !cm.from_cache {
                         // Not loaded yet: older pages until it is (20 at most);
                         // gone (deleted) or too far back: the bottom, as usual.
-                        if cm.has_more && pages < 20 && cm.list.first().is_some_and(|f| msg < f.id) {
+                        if cm.has_more && pages < 20 && cm.oldest_cursor().is_some_and(|f| msg < f) {
                             actions.push(UiAction::LoadOlder(ch));
                             self.scroll_restore.set(Some((ch, msg, off, pages + 1)));
                         } else {
@@ -3750,7 +3750,7 @@ impl RustCord {
         if let Some(n) = new_since.filter(|n| n.bar) {
             let count = cm.list.iter().filter(|m| m.id > n.last_read && Some(m.author.id) != me && !hidden(m)).count();
             // More missed than is loaded: "50+ new messages".
-            let more = cm.has_more && cm.list.first().is_some_and(|m| m.id > n.last_read);
+            let more = cm.has_more && cm.oldest_cursor().is_some_and(|m| m > n.last_read);
             let since = first_new.filter(|_| !more).unwrap_or(n.last_read);
             if count > 0 {
                 self.new_messages_bar(ui, list_rect, ch, since.timestamp_ms(), count, more, actions);

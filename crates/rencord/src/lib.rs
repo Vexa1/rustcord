@@ -323,8 +323,10 @@ impl Rencord {
                     let _ = std::fs::create_dir_all(dir);
                 }
                 // Written whole then renamed, so a crash never leaves half a file.
-                let tmp = path.with_extension("json.tmp");
+                // The temporary name is this process's own: two windows may save at once.
+                let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
                 if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
+                    let _ = std::fs::remove_file(&tmp);
                     log::error!("couldn't save Rencord config: {e}");
                 }
             }
