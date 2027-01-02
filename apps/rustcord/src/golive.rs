@@ -2345,6 +2345,11 @@ impl RustCord {
                 pk.options = None;
             }
         }
+        // (A fresh list each time Stream Audio opens: applications open and close, and the
+        // sound device may be added while the window is open.)
+        if !matches!(pk.options, Some((_, Some((OptionsSub::Apps, _))))) && !matches!(pk.playing, Playing::Unlisted) {
+            pk.playing = Playing::Unlisted;
+        }
         if let Some(apps) = apps_choice {
             voice::set_stream_audio_apps(apps.clone());
             pk.audio_apps = apps;
