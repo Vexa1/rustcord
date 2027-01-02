@@ -291,7 +291,8 @@ fn name(pid: i32) -> Option<String> {
     // SAFETY: a buffer of the size given.
     let length = unsafe { proc_pidpath(responsible(pid), path.as_mut_ptr().cast(), path.len() as u32) };
     let path = std::str::from_utf8(path.get(..usize::try_from(length).ok()?)?).ok()?;
-    application(path).map(str::to_owned)
+    // (Some versions count the end mark in the length, which would make another name of it.)
+    application(path.trim_end_matches('\0')).map(str::to_owned)
 }
 
 /// The processes that have the driver open, and whether they play now.
@@ -314,7 +315,8 @@ pub fn applications() -> Vec<String> {
     open.sort_by_key(|name| name.to_lowercase());
     names.extend(open);
     let mut seen = std::collections::HashSet::new();
-    names.retain(|name| seen.insert(name.clone()));
+    // (The first spelling wins: the one that plays now, from the driver.)
+    names.retain(|name| seen.insert(name.to_lowercase()));
     names
 }
 
