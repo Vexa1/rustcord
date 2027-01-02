@@ -1291,14 +1291,21 @@ impl Http {
         if slots.len() != uploads.len() {
             return Err(anyhow!("Discord didn't accept the upload"));
         }
-        let mut attachments = Vec::new();
-        for (i, ((u, slot), size)) in uploads.iter().zip(&slots).zip(&sizes).enumerate() {
+        // Check the addresses first, then send all the files at the same time:
+        // with several files the upload takes as long as the slowest one, not
+        // the sum of them all. The entries stay in the uploads' order.
+        let mut checked = Vec::with_capacity(uploads.len());
+        for ((u, slot), size) in uploads.iter().zip(&slots).zip(&sizes) {
             let (Some(url), Some(stored)) = (slot["upload_url"].as_str(), slot["upload_filename"].as_str()) else {
                 return Err(anyhow!("Discord didn't say where to upload {}", u.filename));
             };
             if !url.starts_with("https://") {
                 return Err(anyhow!("Discord's upload address for {} isn't secure (https)", u.filename));
             }
+            checked.push((u, url, stored, *size));
+        }
+        let total = uploads.len();
+        let results = futures_util::future::join_all(checked.iter().enumerate().map(|(i, &(u, url, stored, size))| async move {
             // (No token: this goes to the storage service, not to Discord's API.
             // The address is a signed link, so it stays out of the error.)
             let sent = Instant::now();
@@ -1326,12 +1333,16 @@ impl Http {
                     return Err(anyhow!("uploading {} failed ({e})", u.filename));
                 }
             };
-            reqlog::record_media("PUT", url, sent, Some(resp.status().as_u16()), 0, Some(format!("{:.1} MB sent", *size as f64 / 1_048_576.0)));
-            log::info!("upload {}/{}: storage answered {} ({size} bytes)", i + 1, uploads.len(), resp.status().as_u16());
+            reqlog::record_media("PUT", url, sent, Some(resp.status().as_u16()), 0, Some(format!("{:.1} MB sent", size as f64 / 1_048_576.0)));
+            log::info!("upload {}/{}: storage answered {} ({size} bytes)", i + 1, total, resp.status().as_u16());
             if !resp.status().is_success() {
                 return Err(anyhow!("uploading {} failed ({})", u.filename, resp.status().as_u16()));
             }
-            attachments.push(stored_attachment(i, u, stored));
+            Ok(stored_attachment(i, u, stored))
+        })).await;
+        let mut attachments = Vec::with_capacity(results.len());
+        for result in results {
+            attachments.push(result?);
         }
         Ok(attachments)
     }
