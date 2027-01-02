@@ -33,6 +33,7 @@ mod backend;
 mod better_sessions;
 mod browser_locale;
 mod compress;
+mod custom_soundboard;
 mod dates;
 mod decompress;
 mod demo;

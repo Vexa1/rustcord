@@ -118,6 +118,9 @@ pub struct Soundboard {
     /// The last live application audio state sent to the backend: call gen,
     /// channel, application and volume.
     mic_app_sent: Option<(u64, Id, String, f32)>,
+    /// Your own sounds: audio files you added from your computer
+    /// (`custom_soundboard.rs`).
+    pub custom: crate::custom_soundboard::CustomSounds,
 }
 
 /// MicSoundboard's note for a sound that can't play.
@@ -225,6 +228,7 @@ impl RustCord {
             return;
         }
         self.soundboard.choose_for = None;
+        self.soundboard.custom.ensure_loaded(self.config_dir.as_deref());
         self.soundboard.open = Some((anchor, self.ctx.cumulative_pass_nr()));
         self.soundboard.search.clear();
         self.api_get_once("soundboard-defaults", "/soundboard-default-sounds");
@@ -502,6 +506,66 @@ impl RustCord {
     /// Play a sound locally at Discord's volume × the soundboard and output volumes.
     pub fn play_sound(&mut self, id: Id, volume: f32) {
         self.play_sound_from(id, volume, None);
+    }
+
+    /// Play one of your own sounds: you hear it on your speakers, even when
+    /// the server turns Discord's soundboard off. While you're in a call and
+    /// can be heard, it also goes through your mic as your voice, so the
+    /// others in the call hear it (unless you're muted, server muted,
+    /// deafened or can't speak there).
+    fn play_custom_sound(&mut self, id: u64) {
+        let Some(sound) = self.soundboard.custom.sounds.iter().find(|s| s.id == id).cloned() else { return };
+        let key = format!("rustcord-custom-sound://{id}");
+        let bytes = match self.audio.cache.get(&key).cloned() {
+            Some(b) => b,
+            None => match self.soundboard.custom.load_bytes(&sound) {
+                Ok(b) => {
+                    self.audio.cache.insert(key, b.clone());
+                    b
+                }
+                Err(e) => {
+                    self.toast(crate::i18n::trf("Couldn't play that sound: {e}", &[("e", &e)]), true);
+                    return;
+                }
+            },
+        };
+        let facts = self.call_facts();
+        let (deaf, server_deaf) = facts.map_or((self.self_deaf, false), |f| (f.self_deaf, f.server_deaf));
+        if deaf || server_deaf {
+            self.toast(crate::i18n::tr("You can't hear sounds while deafened."), true);
+            return;
+        }
+        let sb = self.voice_ui.prefs.soundboard_volume;
+        let out = self.voice_ui.prefs.output_volume;
+        let gain = (sb / 100.0 * out / 100.0).clamp(0.0, 2.0);
+        if gain > 0.0 {
+            let me = self.store.me_id();
+            self.audio.play_user_effect(bytes.clone(), gain, me.map(|u| u.0));
+        }
+        // Others hear it through your microphone as your voice, where you can be heard.
+        let Some(call) = self.mic_call() else { return };
+        let Some(mut f) = facts else { return };
+        f.own_sound = true;
+        f.available = true;
+        match mic::route(&f, true) {
+            Route::Mic => {
+                let gain = self.mic_soundboard().map_or_else(|| (sb / 100.0).clamp(0.0, 2.0), |o| o.gain(1.0, sb));
+                if gain > 0.0 {
+                    self.decode_for_mic(bytes, gain, call);
+                }
+            }
+            Route::Blocked(why) => {
+                let note = match why {
+                    Blocked::Muted => "Only you hear this sound: you're muted.",
+                    Blocked::ServerMuted => "Only you hear this sound: you're server muted.",
+                    Blocked::CantSpeak => "Only you hear this sound: you can't speak in this channel.",
+                    Blocked::Deafened => "You can't hear sounds while deafened.",
+                };
+                self.toast(crate::i18n::tr(note), true);
+            }
+            // (Your own sounds never go to Discord's soundboard.)
+            Route::Discord => {}
+        }
     }
 
     /// The call you're in, as [`PendingSound`] keeps it.
@@ -813,6 +877,11 @@ impl RustCord {
         let favourites: Vec<Sound> = fav_ids.iter().filter_map(|id| all.get(id).cloned()).collect();
         let can_favourite = self.compose.frecency.is_some() && !self.api_busy("expr:fav");
         let mut fav_click: Option<(Id, bool)> = None;
+        // Your own sounds (`custom_soundboard.rs`), and what was clicked.
+        let custom: Vec<crate::custom_soundboard::CustomSound> = self.soundboard.custom.sounds.clone();
+        let mut add_custom = false;
+        let mut play_custom: Option<u64> = None;
+        let mut remove_custom: Option<u64> = None;
 
         let mut send: Option<Sound> = None;
         let mut preview: Option<Sound> = None;
@@ -997,6 +1066,66 @@ impl RustCord {
                             }
                             ui.add_space(6.0);
                         };
+                        if choosing.is_none() {
+                            let (h, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                            ui.painter().text(pos2(h.left() + 4.0, h.center().y), Align2::LEFT_CENTER, crate::i18n::tr("My Sounds"), bold_font(13.0), t.text_muted);
+                            let add_r = Rect::from_min_size(pos2(h.right() - 104.0, h.top() + 3.0), vec2(100.0, 24.0));
+                            let ar = ui.interact(add_r, egui::Id::new("custom_sound_add"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                            let over = ui.rect_contains_pointer(add_r);
+                            ui.painter().rect_filled(add_r, 6.0, if over { overlay(0.24) } else { overlay(0.12) });
+                            ui.painter().text(pos2(add_r.left() + 14.0, add_r.center().y), Align2::CENTER_CENTER, icon::ADD, icon_font(13.0), t.header_primary);
+                            ui.painter().text(pos2(add_r.left() + 26.0, add_r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Add Sound"), bold_font(12.5), t.header_primary);
+                            if ar.on_hover_text(crate::i18n::tr("Add an audio file from this computer")).clicked() {
+                                add_custom = true;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::i18n::tr("You hear these even when soundboards are off in the server. Others in the call hear them through your mic as your voice while you can speak."))
+                                        .size(11.0)
+                                        .color(t.text_muted),
+                                )
+                                .wrap(),
+                            );
+                            if !custom.is_empty() {
+                                ui.add_space(4.0);
+                                let cols = 3;
+                                let gap = 8.0;
+                                let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+                                for chunk in custom.chunks(cols) {
+                                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+                                    for (i, s) in chunk.iter().enumerate() {
+                                        let r = Rect::from_min_size(pos2(row.left() + i as f32 * (w + gap), row.top()), vec2(w, 32.0));
+                                        let resp = ui.interact(r, egui::Id::new(("custom_sound", s.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                        let over = ui.rect_contains_pointer(r);
+                                        ui.painter().rect_filled(r, 8.0, if over { overlay(0.24) } else { overlay(0.12) });
+                                        ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, icon::AUDIO, icon_font(13.0), t.text_normal);
+                                        let del_w = if over { 22.0 } else { 0.0 };
+                                        let clip = ui.painter_at(Rect::from_min_max(r.min, pos2(r.right() - 6.0 - del_w, r.bottom())));
+                                        super::paint_text_emoji(ui, &clip, pos2(r.left() + 28.0, r.center().y), &s.name, bold_font(13.5), t.header_primary);
+                                        let mut acted = false;
+                                        if del_w > 0.0 {
+                                            let dr = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 22.0));
+                                            let d = ui.interact(dr, egui::Id::new(("custom_sound_del", s.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                            let red = Color32::from_rgb(0xf5, 0x73, 0x76);
+                                            ui.painter().text(dr.center(), Align2::CENTER_CENTER, icon::DELETE, icon_font(13.0), if d.hovered() { red } else { t.interactive_normal });
+                                            if d.on_hover_text(crate::i18n::tr("Remove sound")).clicked() {
+                                                remove_custom = Some(s.id);
+                                                acted = true;
+                                            }
+                                        }
+                                        let resp = resp.on_hover_text(format!(
+                                            "{}\n{}",
+                                            s.name,
+                                            crate::i18n::tr("Plays for you even when the server turns soundboards off. People in the call hear it through your mic as your voice while you can speak.")
+                                        ));
+                                        if resp.clicked() && !acted {
+                                            play_custom = Some(s.id);
+                                        }
+                                    }
+                                }
+                                ui.add_space(6.0);
+                            }
+                        }
                         if !favourites.is_empty() {
                             section(ui, "Favourites", None, Some(icon::STAR), favourites.iter().collect());
                         }
@@ -1039,6 +1168,24 @@ impl RustCord {
         }
         if let Some(s) = preview {
             self.play_sound(s.id, s.volume);
+        }
+        if add_custom {
+            let picked = rfd::FileDialog::new()
+                .set_title(crate::i18n::tr("Add a Sound"))
+                .add_filter(crate::i18n::tr("Audio"), crate::custom_soundboard::AUDIO_EXTS)
+                .pick_file();
+            if let Some(path) = picked {
+                match self.soundboard.custom.add_path(&path) {
+                    Ok(s) => self.toast_success(crate::i18n::trf("Added {name} to My Sounds.", &[("name", &s.name)])),
+                    Err(e) => self.toast(crate::i18n::trf("Couldn't add that sound: {e}", &[("e", &e)]), true),
+                }
+            }
+        }
+        if let Some(id) = remove_custom {
+            self.soundboard.custom.remove(id);
+        }
+        if let Some(id) = play_custom {
+            self.play_custom_sound(id);
         }
         if get_nitro {
             self.soundboard.open = None;
