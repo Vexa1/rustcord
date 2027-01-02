@@ -1,17 +1,27 @@
 # Builds RustCord for macOS on GitHub's machines: an Apple Silicon and an Intel
 # build, joined into one RustCord.app in a .dmg, which is then started on a Mac
 # and photographed. A pull request only gets the tests, which compile the same
-# code; every push gets the .dmg under the run's "Artifacts". A version tag
-# (v1.2.3) also attaches it to that version's draft release, next to the Windows
-# installer; the release is published once everything is attached (releases are
-# immutable from then on, with GitHub's release attestation).
+# code; every push gets the .dmg under the run's "Artifacts".
+#
+# How to release a new version:
+#   Tag:    set [workspace.package] version in Cargo.toml and Cargo.lock, commit,
+#           then push tag vX.Y.Z on that commit. The tag must match Cargo.toml.
+#   Button: Actions > macOS build > Run workflow, choose the branch (or type a
+#           branch, tag or commit in "ref"), tick "Publish a release", and add
+#           short release notes if you want them. The version and tag come from
+#           Cargo.toml on that ref; the tag vX.Y.Z is created for you.
+# A release that is already a draft (for example one you made to sign first) is
+# filled in and stays a draft when a tag is pushed. A published release is never
+# changed: bump the version to release again.
+# The universal build targets macOS 11.0; macOS 10.15 Catalina is built by
+# catalina.yml (Intel only).
 name: macOS build
 
 on:
   push:
     branches: [main, macos]
     tags: ["v*"]
-    paths-ignore: &no-app-code
+    paths-ignore:
       # Nothing here ends up in RustCord for macOS. (A version tag always builds.)
       - "*.md"
       - "apps/setup/i18n/**"
@@ -32,9 +42,47 @@ on:
       - ".github/workflows/website.yml"
       - ".github/workflows/windows.yml"
   pull_request:
-    paths-ignore: *no-app-code
+    paths-ignore:
+      - "*.md"
+      - "apps/setup/i18n/**"
+      - "apps/setup/src/**"
+      - "bucket/**"
+      - "build-installer.cmd"
+      - "docs/**"
+      - "packaging/linux/**"
+      - "packaging/windows-arm64.*"
+      - "packaging/winget/**"
+      - "server/**"
+      - "trailer/**"
+      - "website/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/*.*"
+      - ".github/workflows/linux.yml"
+      - ".github/workflows/package-managers.yml"
+      - ".github/workflows/website.yml"
+      - ".github/workflows/windows.yml"
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Branch, tag or commit to build (empty = the branch chosen above)"
+        type: string
+        default: ""
+      publish:
+        description: "Publish a GitHub release for the version in Cargo.toml"
+        type: boolean
+        default: false
+      draft:
+        description: "Keep the release as a draft (sign it before publishing)"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the release as a pre-release (beta)"
+        type: boolean
+        default: false
+      notes:
+        description: "Short release notes (empty = bullet list of new commits)"
+        type: string
+        default: ""
       apple-silicon:
         description: "Run the tests on Apple Silicon instead of Intel"
         type: boolean
@@ -45,9 +93,9 @@ permissions:
 
 concurrency:
   # A newer push to the same branch or pull request stops the build before it. Version
-  # tags are never stopped: their build makes the release's files.
+  # tags and releases started by hand are never stopped: they make the release's files.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.publish) }}
 
 env:
   # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike.
@@ -57,17 +105,152 @@ env:
 # Silicon one free: 22 of 140 jobs never got one between 2026-12-17 and 2026-12-24, and
 # each of those failed its run (1 of 58 on Intel).
 jobs:
+  prepare:
+    # Checks the version before the long build: Cargo.toml and Cargo.lock must agree,
+    # a version tag must match Cargo.toml, and a release started by hand must not
+    # overwrite an existing tag or release. Also makes the short release notes.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      release: ${{ steps.meta.outputs.release }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Cargo.lock matches Cargo.toml
+        # A version bump in Cargo.toml also needs its entry in Cargo.lock updated;
+        # this is the same --locked check the build does, but in seconds.
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - id: meta
+        name: Check version and prepare release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Cargo.toml [workspace.package] version '$version' is not X.Y.Z or X.Y.Z-beta.N"
+            exit 1
+          fi
+          tag="v$version"
+          sha=$(git rev-parse HEAD)
+          release=false
+          publish=false
+          prerelease=false
+
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "$tag" ]; then
+              echo "::error::Tag $REF_NAME does not match the version in Cargo.toml ($version, expected tag $tag). Push tag $tag on this commit, or make Cargo.toml match the tag."
+              exit 1
+            fi
+            release=true
+            publish=true
+          elif [ "$EVENT" = workflow_dispatch ] && [ "$INPUT_PUBLISH" = true ]; then
+            release=true
+            if [ "$INPUT_DRAFT" = true ]; then publish=false; else publish=true; fi
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              tagged=$(git rev-parse "refs/tags/$tag^{commit}")
+              if [ "$tagged" != "$sha" ]; then
+                echo "::error::Tag $tag already exists on $tagged, not on this commit ($sha). Bump [workspace.package] version in Cargo.toml to release new code."
+                exit 1
+              fi
+            fi
+          fi
+
+          if [ "$release" = true ]; then
+            case "$version" in *-*) prerelease=true ;; esac
+            if [ "$INPUT_PRERELEASE" = true ]; then prerelease=true; fi
+            if gh release view "$tag" >/dev/null 2>&1; then
+              is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+              if [ "$is_draft" != true ]; then
+                echo "::notice::Release $tag is already published. This run builds and tests the code but does not publish again. Bump the version in Cargo.toml to make a new release."
+                release=false
+              elif [ "$EVENT" = push ]; then
+                # A draft is waiting (usually to be signed): fill it, but leave publishing to the owner.
+                publish=false
+              fi
+            fi
+          fi
+
+          notes=""
+          if [ "$release" = true ]; then
+            prev=$(git describe --tags --abbrev=0 --exclude "$tag" 2>/dev/null || true)
+            if [ -n "$prev" ]; then
+              log=$(git log -n 15 --no-merges --format='* %s' "$prev..HEAD")
+            else
+              log=$(git log -n 15 --no-merges --format='* %s' HEAD)
+            fi
+            notes="$INPUT_NOTES"
+            if [ -n "$log" ]; then
+              if [ -n "$prev" ]; then
+                heading="Changes since $prev:"
+              else
+                heading="Changes:"
+              fi
+              if [ -n "$notes" ]; then
+                notes="$notes
+
+          $heading
+          $log"
+              else
+                notes="$heading
+          $log"
+              fi
+            fi
+          fi
+
+          delim="NOTES_$(date +%s)_$$"
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "sha=$sha"
+            echo "release=$release"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+            echo "notes<<$delim"
+            printf '%s\n' "$notes"
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Version $version, tag $tag, commit $sha, release=$release, publish=$publish, prerelease=$prerelease"
+
   build:
+    needs: prepare
     # The commit that starts a version ("RustCord 1.2.3: ...") is pushed with its tag, which
     # builds the same code: once is enough.
     if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'RustCord 0.')) }}
     strategy:
+      fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15-intel
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - name: Install nasm
@@ -107,10 +290,12 @@ jobs:
           retention-days: 3
 
   test:
+    needs: prepare
     # The commit that starts a version ("RustCord 1.2.3: ...") is pushed with its tag, which
     # builds the same code: once is enough.
     if: ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'RustCord 0.') }}
     runs-on: ${{ inputs.apple-silicon && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 120
     env:
       # Without debug information the tests build faster and their cache is smaller. A
       # failed test still says its file and line.
@@ -118,6 +303,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
@@ -130,11 +316,14 @@ jobs:
         run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit
 
   package:
-    needs: build
+    # Waits for the tests too: a failed test stops the .dmg and the release.
+    needs: [prepare, build, test]
     runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -143,6 +332,19 @@ jobs:
 
       - name: Package
         run: sh packaging/macos/package.sh rustcord-aarch64-apple-darwin/rustcord rustcord-x86_64-apple-darwin/rustcord
+
+      - name: Check the DMG name and checksum
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          dmg="dist/RustCord-$VERSION-macos-universal.dmg"
+          if [ ! -f "$dmg" ]; then
+            echo "::error::Expected $dmg, but package.sh made:"
+            ls -l dist
+            exit 1
+          fi
+          (cd dist && shasum -a 256 -c "RustCord-$VERSION-macos-universal.dmg.sha256")
 
       - name: Smoke test
         run: sh packaging/macos/smoke-test.sh
@@ -162,11 +364,10 @@ jobs:
             dist/*.dmg.sha256
 
   release:
-    # The only job that may write to the repository: it attaches what `package`
-    # made, and runs nothing from the repository itself. A failed smoke test
-    # stops it, as before.
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    # The only job that may write to the repository: it makes the release and attaches
+    # what `package` made, and runs nothing from the repository itself.
+    needs: [prepare, package]
+    if: needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,9 +377,77 @@ jobs:
           name: rustcord-macos-universal
           path: dist
 
-      - name: Attach to the draft release
+      - name: Check the DMG and its checksum
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg="dist/RustCord-$VERSION-macos-universal.dmg"
+          if [ ! -f "$dmg" ] || [ ! -f "$dmg.sha256" ]; then
+            echo "::error::The release needs $dmg and $dmg.sha256, but the artifact has:"
+            ls -l dist
+            exit 1
+          fi
+          (cd dist && sha256sum -c "RustCord-$VERSION-macos-universal.dmg.sha256")
+
+      - name: Write the release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          set -euo pipefail
+          {
+            if [ -n "$NOTES" ]; then printf '%s\n\n' "$NOTES"; fi
+            printf 'The asset is the universal DMG for Apple Silicon and Intel Macs (macOS 11 or newer). It is ad-hoc signed, not notarized by Apple; allow the first start in System Settings → Privacy & Security.\n\n'
+            printf 'Built from commit %s by GitHub Actions. Check the download with: shasum -a 256 -c RustCord-%s-macos-universal.dmg.sha256\n' "$SHA" "$VERSION"
+          } > notes.md
+          {
+            printf '### RustCord %s — macOS release\n\n' "$VERSION"
+            cat notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" dist/*.dmg dist/*.dmg.sha256 --clobber
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="RustCord $VERSION — macOS (universal DMG)"
+          files=("dist/RustCord-$VERSION-macos-universal.dmg" "dist/RustCord-$VERSION-macos-universal.dmg.sha256")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            if [ "$is_draft" != true ]; then
+              echo "::error::Release $TAG is already published and cannot be changed. Bump the version in Cargo.toml to make a new release."
+              exit 1
+            fi
+            gh release upload "$TAG" "${files[@]}" --clobber
+            edit=()
+            # Keep notes written in an existing draft unless the button gave notes.
+            body=$(gh release view "$TAG" --json body --jq .body)
+            if [ -n "$body" ] && [ -z "$INPUT_NOTES" ]; then
+              :
+            else
+              edit+=(--notes-file notes.md)
+            fi
+            if [ "$PRERELEASE" = true ]; then edit+=(--prerelease); fi
+            if [ "$PUBLISH" = true ]; then edit+=(--draft=false); fi
+            if [ "${#edit[@]}" -gt 0 ]; then
+              gh release edit "$TAG" "${edit[@]}"
+            fi
+            echo "Updated the existing draft release $TAG (published=$PUBLISH)."
+          else
+            args=(--target "$SHA" --title "$title" --notes-file notes.md)
+            if [ "$PUBLISH" != true ]; then args+=(--draft); fi
+            if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+            echo "Created the release $TAG (published=$PUBLISH, prerelease=$PRERELEASE)."
+          fi
