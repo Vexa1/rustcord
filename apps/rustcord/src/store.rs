@@ -4812,7 +4812,9 @@ mod tests {
         let ch = Id(9);
         let mut store = Store::default();
         store.messages.entry(ch).or_default();
-        assert!(store.show_cached_page(ch, page(101..=150)));
+        let mut cached = rpage(101..=150);
+        cached.reverse();
+        assert!(store.show_cached_page(ch, cached));
         let mut gone = Message { id: Id(50), channel_id: ch, content: "old".into(), ..Default::default() };
         gone.meta.deleted = true;
         store.merge_logged(ch, vec![gone]);
