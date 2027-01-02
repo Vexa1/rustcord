@@ -34,7 +34,7 @@ jobs:
       - name: Patch for Catalina
         run: |
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
-          import hashlib, io, pathlib, re, tarfile, urllib.request
+          import hashlib, pathlib, urllib.request
           P = pathlib.Path
 
           def edit(path, old, new):
@@ -42,48 +42,13 @@ jobs:
               assert old in s, f"{path}: expected text not found: {old!r}"
               p.write_text(s.replace(old, new))
 
-          # 1. cpal: remove the macOS 14.2 "process tap" calls (system-audio recording,
-          #    which RustCord doesn't offer on macOS). Without this dyld can't load the app.
-          cpal = P("crates/vendor/cpal")
-          if not cpal.exists():  # older snapshots use the crates.io copy
-              want = re.search(r'name = "cpal"\nversion = "0\.18\.2"\n.*\nchecksum = "(\w+)"',
-                               P("Cargo.lock").read_text()).group(1)
-              data = urllib.request.urlopen(urllib.request.Request(
-                  "https://static.crates.io/crates/cpal/cpal-0.18.2.crate",
-                  headers={"User-Agent": "catalina-build"})).read()
-              assert hashlib.sha256(data).hexdigest() == want, "cpal checksum mismatch"
-              tarfile.open(fileobj=io.BytesIO(data)).extractall("crates/vendor")
-              (cpal.parent / "cpal-0.18.2").rename(cpal)
-              edit("Cargo.toml", "[patch.crates-io]\n",
-                   '[patch.crates-io]\ncpal = { path = "crates/vendor/cpal" }\n')
-
-          (cpal / "src/host/coreaudio/macos/loopback.rs").write_text('''\
-          //! Catalina build: process taps need macOS 14.2, so loopback is unsupported.
-          use super::device::Device;
-          use crate::{Error, ErrorKind};
-
-          #[derive(PartialEq, Eq)]
-          pub struct LoopbackDevice {
-              pub aggregate_device: Device,
-          }
-
-          impl LoopbackDevice {
-              pub fn from_device(_device: &Device) -> Result<Self, Error> {
-                  Err(ErrorKind::UnsupportedOperation.into())
-              }
-          }
-          ''')
-
-          # 2. Allow the app to start on 10.15.
-          edit("packaging/macos/Info.plist", "<string>11.0</string>", "<string>10.15</string>")
-
-          # 3. The updater would install the official build (macOS 11+) over this one.
+          # 1. The updater would install the official build (macOS 10.15+) over this one.
           edit("apps/rustcord/src/updater.rs",
                '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n',
                '#[cfg(target_os = "macos")]\n    fn find(_pretend: bool) -> Option<Self> {\n'
                '        if cfg!(target_os = "macos") {\n            return None;\n        }\n')
 
-          # 4. Package an Intel-only app (every Catalina Mac is Intel).
+          # 2. Package an Intel-only app (every Catalina Mac is Intel).
           pkg = "packaging/macos/package.sh"
           edit(pkg, '"$arm" "$intel"\n', '"$intel"\n')
           if '"$(dirname "$arm")/$helper" ' in P(pkg).read_text():
@@ -210,7 +175,7 @@ jobs:
               });
             };
           '''
-          # 5. A sign-in form for web engines too old for Discord's login page.
+          # 3. A sign-in form for web engines too old for Discord's login page.
           js = "apps/rustcord/src/login-handoff.js"
           anchor = ('  addEventListener("DOMContentLoaded", () => {\n'
                     '    if (typeof PublicKeyCredential === "undefined") note(')
@@ -550,7 +515,7 @@ jobs:
               }
           }
           '''
-          # 6. Fonts for "fancy" letters in channel names (boxes on Catalina).
+          # 4. Fonts for "fancy" letters in channel names (boxes on Catalina).
           font = urllib.request.urlopen(urllib.request.Request(
               "https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansmath/NotoSansMath-Regular.ttf",
               headers={"User-Agent": "catalina-build"})).read()
@@ -569,7 +534,7 @@ jobs:
                   ("geneva", "/System/Library/Fonts/Geneva.ttf", false),
           ''')
 
-          # 7. Watch streams and cameras with the Mac's video hardware (VideoToolbox).
+          # 5. Watch streams and cameras with the Mac's video hardware (VideoToolbox).
           P("crates/voice/src/video_decode_macos.rs").write_text(DECODER)
           edit("crates/voice/src/lib.rs", "mod video_decode_windows;\n",
                'mod video_decode_windows;\n#[cfg(target_os = "macos")]\nmod video_decode_macos;\n')
@@ -740,7 +705,7 @@ jobs:
           }
 
           '''
-          # 8. Screen sharing (whole screens, no sound) with AVFoundation's screen input.
+          # 6. Screen sharing (whole screens, no sound) with AVFoundation's screen input.
           camera = "crates/voice/src/screen/camera_macos.rs"
           edit(camera, "fn new(device: &AVCaptureDevice, session: &AVCaptureSession,",
                "fn new(device: &AnyObject, session: &AVCaptureSession,")
@@ -794,7 +759,7 @@ jobs:
                '''crate::i18n::tr(if cfg!(target_os = "macos") { "Choose a screen. Sound isn't shared." } else { "Your desktop asks which screen or window to share." }).into(),''')
           edit("crates/voice/Cargo.toml", '"CMSampleBuffer", "CMFormatDescription"]',
                '"CMSampleBuffer", "CMFormatDescription", "CMTime"]')
-          # 9. Backup fonts for styled alphabets, symbols and more scripts, used only for
+          # 7. Backup fonts for styled alphabets, symbols and more scripts, used only for
           #    characters the fonts above lack. Bold and medium text inherit them.
           FONTS = [
               ("notosans",
@@ -938,9 +903,11 @@ jobs:
 
       - name: Build
         run: |
-          extra=""
-          if [ -d crates/nowplaying-mac-helper ]; then extra="-p nowplaying-mac-helper"; fi
-          cargo build --release -p rustcord $extra --target x86_64-apple-darwin
+          if [ -d crates/nowplaying-mac-helper ]; then
+            cargo build --release -p rustcord -p nowplaying-mac-helper --target x86_64-apple-darwin
+          else
+            cargo build --release -p rustcord --target x86_64-apple-darwin
+          fi
 
       - name: Check the program against Catalina
         run: |

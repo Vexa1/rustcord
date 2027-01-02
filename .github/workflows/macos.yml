@@ -13,8 +13,8 @@
 # A release that is already a draft (for example one you made to sign first) is
 # filled in and stays a draft when a tag is pushed. A published release is never
 # changed: bump the version to release again.
-# The universal build targets macOS 11.0; macOS 10.15 Catalina is built by
-# catalina.yml (Intel only).
+# The universal build targets macOS 10.15 Catalina. catalina.yml builds an
+# Intel-only 10.15 variant with extra patches for older systems.
 name: macOS build
 
 on:
@@ -99,7 +99,7 @@ concurrency:
 
 env:
   # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike.
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  MACOSX_DEPLOYMENT_TARGET: "10.15"
 
 # Everything runs on Intel machines, which build for both. GitHub often has no Apple
 # Silicon one free: 22 of 140 jobs never got one between 2026-12-17 and 2026-12-24, and
@@ -399,7 +399,7 @@ jobs:
           set -euo pipefail
           {
             if [ -n "$NOTES" ]; then printf '%s\n\n' "$NOTES"; fi
-            printf 'The asset is the universal DMG for Apple Silicon and Intel Macs (macOS 11 or newer). It is ad-hoc signed, not notarized by Apple; allow the first start in System Settings → Privacy & Security.\n\n'
+            printf 'The asset is the universal DMG for Apple Silicon and Intel Macs (macOS 10.15 or newer). It is ad-hoc signed, not notarized by Apple; allow the first start in System Settings → Privacy & Security.\n\n'
             printf 'Built from commit %s by GitHub Actions. Check the download with: shasum -a 256 -c RustCord-%s-macos-universal.dmg.sha256\n' "$SHA" "$VERSION"
           } > notes.md
           {

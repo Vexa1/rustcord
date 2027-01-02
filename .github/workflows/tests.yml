@@ -1,0 +1,41 @@
+# Runs RustCord's Rust tests on every push to every branch, so a branch can be
+# checked without a version tag or a release. Separate from "macOS build": it
+# publishes nothing, blocks nothing, and does not replace the tests the release
+# workflow runs before it packages a DMG.
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch stops the older test run for it.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      # Without debug information the tests build faster and their cache is smaller.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Only main saves the cache, so branch builds do not push main's cache out
+      # of GitHub's 10 GB limit.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit
