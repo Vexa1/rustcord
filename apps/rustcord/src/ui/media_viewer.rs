@@ -33,11 +33,23 @@ fn press_fill() -> Color32 {
 
 /// How much bigger "Zoom In" (or a click on the picture) shows it: Discord's 2.5×.
 const ZOOM: f32 = 2.5;
-/// The furthest in: each of the picture's own pixels this many points wide,
-/// or this many times its fitted size, whichever is more.
+/// The zoom slider's far end: each of the picture's own pixels this many
+/// points wide, or this many times its fitted size, whichever is more.
+/// Zooming goes past it (see `FARTHEST`).
 const CLOSEST: f32 = 16.0;
+/// The most the picture zooms in: a billion times its fitted size, far past
+/// anything a person can use. Zoom in has no smaller limit than that; the
+/// picture never gets smaller than the whole picture, so it cannot vanish.
+const FARTHEST: f32 = 1.0e9;
 /// A drag this short is a click with an unsteady hand.
 const BOX_MIN: f32 = 12.0;
+
+/// The zoom to use, from the one asked for: never under the whole picture
+/// (`1`, so it cannot vanish), and with no upper limit except what a 32-bit
+/// float holds (`FARTHEST`). A value that is not a number keeps the zoom as it was.
+fn zoom_scale(wanted: f32, current: f32) -> f32 {
+    if wanted.is_nan() { current } else { wanted.clamp(1.0, FARTHEST) }
+}
 
 /// How the picture is looked at.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,16 +75,22 @@ impl Look {
     }
 
     /// Zoomed to `scale` with what is at `at` (from the room's middle) staying there.
-    fn zoom_at(&mut self, scale: f32, at: Vec2, closest: f32) {
-        let scale = scale.clamp(1.0, closest);
+    fn zoom_at(&mut self, scale: f32, at: Vec2) {
+        let scale = zoom_scale(scale, self.scale);
         self.offset = at - (at - self.offset) * (scale / self.scale);
+        if !self.offset.is_finite() {
+            self.offset = Vec2::ZERO;
+        }
         self.scale = scale;
     }
 
     /// Zoomed so that `part` of the window (from the room's middle) fills `room`.
-    fn zoom_to(&mut self, part: Rect, room: Vec2, closest: f32) {
-        let scale = (self.scale * (room.x / part.width()).min(room.y / part.height())).clamp(1.0, closest);
+    fn zoom_to(&mut self, part: Rect, room: Vec2) {
+        let scale = zoom_scale(self.scale * (room.x / part.width()).min(room.y / part.height()), self.scale);
         self.offset = (self.offset - part.center().to_vec2()) * (scale / self.scale);
+        if !self.offset.is_finite() {
+            self.offset = Vec2::ZERO;
+        }
         self.scale = scale;
     }
 
@@ -102,13 +120,13 @@ mod look_tests {
     fn zooming_keeps_the_spot_under_the_pointer() {
         let mut look = Look::default();
         let at = vec2(120.0, -40.0);
-        look.zoom_at(4.0, at, 40.0);
+        look.zoom_at(4.0, at);
         // The picture's point there: (at - offset) / scale, before and after.
         assert!(((at - look.offset) / look.scale - at).length() < 0.001);
-        look.zoom_at(9.0, at, 40.0);
+        look.zoom_at(9.0, at);
         assert!(((at - look.offset) / look.scale - at).length() < 0.001);
-        look.zoom_at(100.0, at, 40.0);
-        assert_eq!(look.scale, 40.0);
+        look.zoom_at(100.0, at);
+        assert_eq!(look.scale, 100.0);
         look.fit();
         assert_eq!(look, Look::default());
     }
@@ -117,7 +135,7 @@ mod look_tests {
     fn a_box_drawn_on_the_picture_fills_the_room() {
         let mut look = Look::default();
         let part = Rect::from_center_size(pos2(100.0, 50.0), vec2(80.0, 40.0));
-        look.zoom_to(part, vec2(800.0, 600.0), 40.0);
+        look.zoom_to(part, vec2(800.0, 600.0));
         assert_eq!(look.scale, 10.0);
         // Its middle is in the room's middle now.
         assert_eq!(look.offset, vec2(-1000.0, -500.0));
@@ -128,6 +146,24 @@ mod look_tests {
         let mut look = Look { offset: vec2(9000.0, 50.0), ..Default::default() };
         look.hold(vec2(2000.0, 300.0), vec2(1000.0, 800.0));
         assert_eq!(look.offset, vec2(750.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_in_has_no_hard_limit() {
+        // Zoom in for a long while: it passes the old 12× and 16× caps.
+        let mut look = Look::default();
+        for _ in 0..40 {
+            look.zoom_at(look.scale * ZOOM, Vec2::ZERO);
+        }
+        assert!(look.scale > 1_000_000.0, "zooms far past the old limits: {}", look.scale);
+        // Zoom out stops at the whole picture: it cannot vanish.
+        look.zoom_at(0.0001, Vec2::ZERO);
+        assert_eq!(look.scale, 1.0);
+        assert_eq!(look.offset, Vec2::ZERO);
+        // Even a huge box zoom stays finite.
+        let mut look = Look::default();
+        look.zoom_to(Rect::from_center_size(pos2(0.0, 0.0), vec2(0.001, 0.001)), vec2(800.0, 600.0));
+        assert!(look.scale.is_finite() && look.offset.is_finite());
     }
 }
 
@@ -180,7 +216,8 @@ enum MoreAct {
 /// The toolbar's buttons, left to right.
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
-    Zoom,
+    ZoomOut,
+    ZoomIn,
     Forward,
     Save,
     Open,
@@ -260,7 +297,7 @@ fn zoom_bar(ui: &Ui, top: Pos2, look: &mut Look, actual: f32, closest: f32) {
     super::a11y(&resp, egui::WidgetType::Slider, crate::i18n::tr("Zoom"));
     if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.dragged()) {
         let share = ((at.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
-        look.zoom_at(closest.powf(share), Vec2::ZERO, closest);
+        look.zoom_at(closest.powf(share), Vec2::ZERO);
     }
     x += SLIDER + 8.0;
     let (r, color, closer) = button(x, 32.0, "in", "Zoom In");
@@ -281,11 +318,11 @@ fn zoom_bar(ui: &Ui, top: Pos2, look: &mut Look, actual: f32, closest: f32) {
     p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.0, -5.5), c + vec2(-3.0, 5.5), c + vec2(-9.0, 5.5)], color, Stroke::NONE));
     p.add(egui::Shape::closed_line(vec![c + vec2(3.0, -5.5), c + vec2(3.0, 5.5), c + vec2(9.0, 5.5)], Stroke::new(1.3_f32, color)));
     if out {
-        look.zoom_at(look.scale / 1.5, Vec2::ZERO, closest);
+        look.zoom_at(look.scale / 1.5, Vec2::ZERO);
     } else if closer {
-        look.zoom_at(look.scale * 1.5, Vec2::ZERO, closest);
+        look.zoom_at(look.scale * 1.5, Vec2::ZERO);
     } else if own_size {
-        look.zoom_at(actual, Vec2::ZERO, closest);
+        look.zoom_at(actual, Vec2::ZERO);
     } else if turned {
         turn(look);
     } else if mirrored {
@@ -402,7 +439,7 @@ impl RustCord {
                     let (wheel, pinch, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
                     let factor = pinch * (wheel * 0.0035).exp();
                     if factor != 1.0 && more.is_none() {
-                        look.zoom_at(look.scale * factor, from_middle(pointer.unwrap_or(middle)), closest);
+                        look.zoom_at(look.scale * factor, from_middle(pointer.unwrap_or(middle)));
                     }
                     // Dragging moves a zoomed picture; over the whole picture (or
                     // with Shift) it draws a box round the part to zoom in on.
@@ -422,7 +459,7 @@ impl RustCord {
                     }
                     if scrim.drag_stopped() {
                         if let Some(part) = part.filter(|r| r.width().min(r.height()) >= BOX_MIN) {
-                            look.zoom_to(part.translate(-middle.to_vec2()), room.size(), closest);
+                            look.zoom_to(part.translate(-middle.to_vec2()), room.size());
                         }
                         ui.data_mut(|d| d.remove::<Pos2>(box_id));
                     }
@@ -431,7 +468,7 @@ impl RustCord {
                         if look.zoomed() {
                             look.fit();
                         } else if on_picture(at) {
-                            look.zoom_at(ZOOM, from_middle(at), closest);
+                            look.zoom_at(ZOOM, from_middle(at));
                         } else {
                             close = true;
                         }
@@ -493,7 +530,7 @@ impl RustCord {
             }
 
             // Top right: the toolbar, then Close.
-            let mut tools = vec![Tool::Zoom];
+            let mut tools = vec![Tool::ZoomOut, Tool::ZoomIn];
             let forwardable = source.as_ref().is_some_and(|m| !m.meta.deleted && !m.meta.pending && !m.meta.failed);
             if v.file.is_some() && forwardable {
                 tools.push(Tool::Forward);
@@ -512,8 +549,8 @@ impl RustCord {
             for (i, &which) in tools.iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(bar.left() + 4.0 + i as f32 * 36.0, bar.top() + 4.0), vec2(32.0, 32.0));
                 let (glyph, tip) = match which {
-                    Tool::Zoom if was_zoomed => (icon::ZOOM_OUT, "Zoom Out"),
-                    Tool::Zoom => (icon::ZOOM_IN, "Zoom In"),
+                    Tool::ZoomOut => (icon::ZOOM_OUT, "Zoom Out"),
+                    Tool::ZoomIn => (icon::ZOOM_IN, "Zoom In"),
                     Tool::Forward => (icon::FORWARD, "Forward"),
                     Tool::Save => (icon::SAVE_MEDIA, "Save Image"),
                     Tool::Open => (icon::WINDOW_LAUNCH, "Open in Browser"),
@@ -610,13 +647,13 @@ impl RustCord {
         // + and - zoom, 0 shows all of it, 1 its own size; R turns it, H mirrors it.
         let key = |k: Key| ctx.input(|i| i.key_pressed(k) && !i.modifiers.command && !i.modifiers.alt);
         if key(Key::Plus) || key(Key::Equals) {
-            look.zoom_at(look.scale * 1.25, Vec2::ZERO, closest);
+            look.zoom_at(look.scale * 1.25, Vec2::ZERO);
         } else if key(Key::Minus) {
-            look.zoom_at(look.scale / 1.25, Vec2::ZERO, closest);
+            look.zoom_at(look.scale / 1.25, Vec2::ZERO);
         } else if key(Key::Num0) {
             look.fit();
         } else if key(Key::Num1) {
-            look.zoom_at(actual, Vec2::ZERO, closest);
+            look.zoom_at(actual, Vec2::ZERO);
         } else if key(Key::R) {
             turn(&mut look);
         } else if key(Key::H) {
@@ -624,8 +661,8 @@ impl RustCord {
         }
 
         match tool {
-            Some(Tool::Zoom) if was_zoomed => look.fit(),
-            Some(Tool::Zoom) => look.zoom_at(ZOOM, Vec2::ZERO, closest),
+            Some(Tool::ZoomOut) => look.zoom_at(look.scale / ZOOM, Vec2::ZERO),
+            Some(Tool::ZoomIn) => look.zoom_at(look.scale * ZOOM, Vec2::ZERO),
             Some(Tool::Forward) => {
                 if let (Some((ch, msg)), Some(file)) = (viewer.from, &v.file) {
                     self.start_forward_attachment(ch, msg, file.id);
